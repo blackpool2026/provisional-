@@ -1,0 +1,562 @@
+/* Provisional - cliente offline-first. Sin librerías externas, compatible con Chrome/WebView antiguos. */
+(function () {
+  'use strict';
+  var $ = function (s) { return document.querySelector(s); };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var ls = { get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} }, del: function (k) { try { localStorage.removeItem(k); } catch (e) {} } };
+  function uuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    var b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+    var h = Array.prototype.map.call(b, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
+  var digits = function (s) { return String(s || '').replace(/\D/g, ''); };
+  var normTxt = function (s) { return String(s || '').normalize ? String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() : String(s || '').toLowerCase().trim(); };
+
+  // ---------- Almacenamiento local (IndexedDB): cada cambio se guarda al instante ----------
+  var DB = (function () {
+    var p;
+    function open() {
+      if (!p) p = new Promise(function (res, rej) {
+        var r = indexedDB.open('provisional', 1);
+        r.onupgradeneeded = function () { r.result.createObjectStore('households', { keyPath: 'id' }); r.result.createObjectStore('meta'); };
+        r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); };
+      });
+      return p;
+    }
+    function run(store, mode, fn) {
+      return open().then(function (d) {
+        return new Promise(function (res, rej) {
+          var t = d.transaction(store, mode), out = fn(t.objectStore(store));
+          t.oncomplete = function () { res(out && out.result); }; t.onerror = function () { rej(t.error); }; t.onabort = function () { rej(t.error); };
+        });
+      });
+    }
+    return {
+      all: function () { return run('households', 'readonly', function (s) { return s.getAll(); }); },
+      get: function (id) { return run('households', 'readonly', function (s) { return s.get(id); }); },
+      put: function (rec) { return run('households', 'readwrite', function (s) { return s.put(rec); }); },
+      clear: function () { return run('households', 'readwrite', function (s) { return s.clear(); }); },
+      mget: function (k) { return run('meta', 'readonly', function (s) { return s.get(k); }); },
+      mset: function (k, v) { return run('meta', 'readwrite', function (s) { return s.put(v, k); }); }
+    };
+  })();
+
+  // ---------- Estado ----------
+  var cfg = window.PROVISIONAL_CONFIG || {}, APP_VERSION = cfg.appVersion || '0.2.0', LIMIT72 = 72 * 3600e3, ROWS_MAX = 200;
+  var S = {
+    base: ls.get('api_base') != null ? ls.get('api_base') : (cfg.apiBase || ''),
+    token: ls.get('token'), user: null, tab: 'censo', cur: null, confl: null, q: '', filter: '', online: navigator.onLine !== false,
+    syncing: false, pending: 0, nconf: 0, lastSync: ls.get('lastSync') || '', expired: false, depth: 0, skip: false, backoff: 0, update: null,
+    dev: ls.get('device') || (function () { var d = uuid(); ls.set('device', d); return d; })()
+  };
+  try { S.user = JSON.parse(ls.get('user') || 'null'); } catch (e) {}
+  if (!S.user) S.token = null;
+  var pendingRec = null, saveT = null, syncT = null, retryT = null, mq = window.matchMedia ? window.matchMedia('(min-width: 900px)') : { matches: false };
+  var isWide = function () { return !!mq.matches; };
+  var ERR = {
+    credenciales_invalidas: 'Usuario o contraseña incorrectos', bloqueado_temporalmente: 'Demasiados intentos. Espera 15 minutos.', cedula_invalida: 'La cédula debe tener entre 6 y 9 dígitos',
+    nombre_requerido: 'Falta el nombre del jefe de casa', sin_permiso: 'No tienes permiso para esto', solo_lectura: 'Tu rol es de solo lectura', observacion_requerida: 'Escribe una observación para devolver',
+    motivo_requerido: 'Escribe el motivo de la excepción (mínimo 5 letras)', debe_resolverlo_el_lider: 'Este choque lo debe resolver un líder', ya_resuelto: 'Este choque ya fue resuelto',
+    registro_aprobado: 'El registro ya fue aprobado; solo puedes conservar la versión del servidor', clave_corta: 'La clave debe tener al menos 8 caracteres', usuario_existe: 'Ese usuario ya existe',
+    usuario_invalido: 'Usuario inválido (3-30 letras, números, punto o guion)', calle_requerida: 'Indica la calle del censista', solo_se_aprueba_lo_enviado: 'Solo se puede aprobar lo que fue enviado',
+    cedula_repetida_en_hogar: 'Una cédula aparece dos veces en la misma familia', cedula_integrante_invalida: 'Una cédula de integrante no es válida', no_puedes_desactivarte: 'No puedes desactivarte a ti mismo'
+  };
+  var KIND = { cedula: 'Cédula', telefono: 'Teléfono', direccion: 'Dirección' };
+
+  function expire() { S.expired = true; S.token = null; ls.del('token'); S.cur = null; S.confl = null; render(); }
+  function api(path, opt) {
+    opt = opt || {};
+    var h = { 'Content-Type': 'application/json' }; if (S.token) h.Authorization = 'Bearer ' + S.token;
+    var ctrl = window.AbortController ? new AbortController() : null, to = setTimeout(function () { if (ctrl) ctrl.abort(); }, 20000);
+    return fetch(S.base + path, { method: opt.method || 'GET', headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined, signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          S.online = true;
+          if (!r.ok) { var e = new Error(j.error || 'http_' + r.status); e.status = r.status; if (r.status === 401 && S.token && path !== '/api/login') expire(); throw e; }
+          if (S.token && h.Authorization) ls.set('verified', String(Date.now()));
+          return j;
+        });
+      })
+      .catch(function (e) { if (!e.status) S.online = false; throw e; })
+      .then(function (v) { clearTimeout(to); return v; }, function (e) { clearTimeout(to); throw e; });
+  }
+  var locked = function () { var v = Number(ls.get('verified') || 0); return !!(S.token && v && Date.now() - v > LIMIT72); };
+
+  // ---------- Utilidades de datos ----------
+  function getPath(o, p) { return p.split('.').reduce(function (a, k) { return a == null ? '' : a[k]; }, o); }
+  function setPath(o, p, v) { var ks = p.split('.'), last = ks.pop(), t = ks.reduce(function (a, k) { return a[k]; }, o); t[last] = v; }
+  function newRec() {
+    return { id: uuid(), data: { zona: S.user.r === 'censista' ? S.user.z : '', direccion: '', tipo: 'casa', servicios: { agua: 'si', luz: 'si', gas: 'no', aseo: 'si', internet: 'no' },
+      jefe: { cedula: '', nombres: '', apellidos: '', telefono: '', correo: '' }, programas: '', integrantes: [] },
+      estado: 'borrador', ready: false, version: 0, observacion: '', dirty: true, rev: 1, op: uuid(), dups: [], conflict: null, updated_at: new Date().toISOString(), created_by: S.user.u };
+  }
+  var readyOf = function (e) { return e === 'enviado' || e === 'aprobado' || e === 'bloqueado'; };
+  function fromServer(it, old) {
+    var r = old || {};
+    r.id = it.id; r.data = it.data; r.estado = it.estado; r.observacion = it.observacion; r.version = it.version; r.ready = readyOf(it.estado); r.dups = it.dups || [];
+    r.dirty = false; r.rev = r.rev || 0; r.conflict = null; r.blocked = false; r.syncError = ''; r.hasConflict = !!it.has_conflict; r.updated_at = it.updated_at; r.created_by = it.created_by;
+    return r;
+  }
+  function touch(rec) {
+    rec.rev = (rec.rev || 0) + 1; rec.op = uuid(); rec.dirty = true; rec.blocked = false; rec.syncError = ''; rec.updated_at = new Date().toISOString();
+    if (rec.estado === 'devuelto') rec.ready = false;
+    pendingRec = rec; clearTimeout(saveT); saveT = setTimeout(flush, 250);
+    var s = $('#saved'); if (s) s.textContent = 'Guardando…';
+  }
+  function flush() {
+    clearTimeout(saveT);
+    if (!pendingRec) return Promise.resolve();
+    var r = pendingRec; pendingRec = null;
+    return DB.put(r).then(function () { var s = $('#saved'); if (s) s.textContent = 'Guardado en este dispositivo ✓'; refreshPending(); scheduleSync(); if (isWide() && S.tab === 'censo' && !S.confl) refreshRows(); });
+  }
+  function getRec(id) { return S.cur && S.cur.id === id ? Promise.resolve(S.cur) : DB.get(id); }
+  function refreshPending() {
+    return DB.all().then(function (a) {
+      S.pending = a.filter(function (r) { return r.dirty && !r.blocked && !r.conflict; }).length;
+      S.nconf = a.filter(function (r) { return r.conflict; }).length; drawChip();
+    });
+  }
+  // Datos repetidos contra lo que ya hay en este dispositivo (el servidor tiene la última palabra)
+  function localKeys(d) {
+    var jc = digits(d.jefe.cedula), keys = [], seen = {};
+    if (jc) { keys.push(['cedula', jc, jc]); seen[jc] = 1; }
+    (d.integrantes || []).forEach(function (p) { var c = digits(p.cedula); if (c && !seen[c]) { seen[c] = 1; keys.push(['cedula', c, c]); } });
+    var t = digits(d.jefe.telefono); if (t) keys.push(['telefono', t, t]);
+    var a = normTxt(d.direccion); if (a) keys.push(['direccion', normTxt(d.zona) + '|' + a, d.direccion]);
+    return keys;
+  }
+  function localDups(rec, all) {
+    var mine = localKeys(rec.data), out = [];
+    all.forEach(function (o) {
+      if (o.id === rec.id || !readyOf(o.estado) && !o.ready) return;
+      var ok = localKeys(o.data);
+      mine.forEach(function (m) { if (ok.some(function (k) { return k[0] === m[0] && k[1] === m[1]; })) out.push({ kind: m[0], value: m[2], where: ((o.data.jefe.nombres || '') + ' ' + (o.data.jefe.apellidos || '')).trim() }); });
+    });
+    return out;
+  }
+
+  // ---------- Sincronización: lotes pequeños, idempotente, reintentos con espera creciente ----------
+  function scheduleSync() { clearTimeout(syncT); if (S.token && navigator.onLine !== false) syncT = setTimeout(function () { sync(); }, 2500); }
+  function retryLater() { S.backoff = Math.min(300000, (S.backoff || 5000) * 2); clearTimeout(retryT); retryT = setTimeout(function () { sync(); }, S.backoff); }
+  function sync(manual) {
+    if (S.syncing || !S.token) return Promise.resolve();
+    if (manual) { S.backoff = 0; clearTimeout(retryT); }
+    S.syncing = true; drawChip();
+    var failed = false;
+    return flush().then(function () { return DB.all(); }).then(function (all) {
+      var dirty = all.filter(function (r) { return r.dirty && !r.conflict && !r.blocked; }), chain = Promise.resolve();
+      for (var i = 0; i < dirty.length; i += 20) (function (batch) {
+        chain = chain.then(function () {
+          var sent = {}; batch.forEach(function (r) { sent[r.id] = r.rev; });
+          return api('/api/sync', { method: 'POST', body: { items: batch.map(function (r) { return { id: r.id, base_version: r.version, ready: r.ready, data: r.data, op: r.op, device: S.dev }; }) } }).then(function (res) {
+            return res.results.reduce(function (c, out) { return c.then(function () { return applyResult(out, sent); }); }, Promise.resolve());
+          });
+        });
+      })(dirty.slice(i, i + 20));
+      return chain;
+    }).then(pull).then(clearResolvedConflicts).then(function () {
+      S.lastSync = new Date().toISOString(); ls.set('lastSync', S.lastSync); S.backoff = 0;
+      if (Date.now() - Number(ls.get('tokenAt') || 0) > 3600e3) return api('/api/refresh', { method: 'POST' }).then(function (j) { S.token = j.token; ls.set('token', j.token); ls.set('tokenAt', String(Date.now())); }).catch(function () {});
+    }).then(checkUpdates)
+      .catch(function (e) { if (e.status !== 401) failed = true; })
+      .then(function () { S.syncing = false; if (failed) retryLater(); return refreshPending(); })
+      .then(function () { if (S.token && locked() === false && $('#lockbox')) render(); else if (S.tab === 'censo' && !S.confl) { if (S.cur) { if (isWide()) refreshRows(); } else render(); } });
+  }
+  function applyResult(out, sent) {
+    return getRec(out.id).then(function (r) {
+      if (!r) return;
+      if (out.status === 'ok' || out.status === 'duplicate' || out.status === 'held') {
+        r.version = out.version; r.estado = out.estado || r.estado; r.dups = out.dups || []; r.syncError = '';
+        if (sent[r.id] === r.rev) r.dirty = false;
+      } else if (out.status === 'conflict') { r.conflict = { id: out.conflict_id }; }
+      else { r.blocked = true; r.syncError = out.status === 'locked' ? 'Este registro ya fue aprobado y no se puede cambiar.' : out.status === 'forbidden' ? 'No tienes permiso sobre este registro.' : 'Datos inválidos: ' + (ERR[out.error] || out.error || ''); }
+      return DB.put(r);
+    });
+  }
+  // Descarga por páginas con cursor: nunca se salta un cambio, aunque haya miles
+  function pull() {
+    var key = 'since_' + S.user.u;
+    function page() {
+      return api('/api/households?limit=200&after=' + encodeURIComponent(ls.get(key) || '')).then(function (j) {
+        return j.items.reduce(function (c, it) {
+          return c.then(function () { return getRec(it.id); }).then(function (l) {
+            if (!l) return DB.put(fromServer(it));
+            if (l.dirty || l.conflict) return; // lo local pendiente no se pisa; el servidor decide si hay choque al enviarlo
+            if (it.version >= l.version) return DB.put(fromServer(it, l));
+          });
+        }, Promise.resolve()).then(function () { if (j.cursor) ls.set(key, j.cursor); if (j.has_more) return page(); });
+      });
+    }
+    return page();
+  }
+  // Si un choque ya lo resolvió otra persona, se adopta la versión del servidor
+  function clearResolvedConflicts() {
+    return DB.all().then(function (all) {
+      var cs = all.filter(function (r) { return r.conflict; }); if (!cs.length) return;
+      return api('/api/conflicts').then(function (j) {
+        var open = {}; j.items.forEach(function (c) { open[c.id] = 1; });
+        return cs.reduce(function (c, r) {
+          if (open[r.conflict.id]) return c;
+          return c.then(function () { return api('/api/household?id=' + r.id); }).then(function (x) { return getRec(r.id).then(function (l) { return DB.put(fromServer(x.item, l || r)); }); });
+        }, Promise.resolve());
+      });
+    });
+  }
+  function cmpVer(a, b) { var x = String(a).split('.'), y = String(b).split('.'); for (var i = 0; i < 3; i++) { var d = (Number(x[i]) || 0) - (Number(y[i]) || 0); if (d) return d < 0 ? -1 : 1; } return 0; }
+  function checkUpdates() {
+    if (Date.now() - Number(ls.get('verChecked') || 0) < 6 * 3600e3) return;
+    ls.set('verChecked', String(Date.now()));
+    if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistration) navigator.serviceWorker.getRegistration().then(function (r) { if (r) r.update(); }).catch(function () {});
+    return api('/api/version').then(function (v) {
+      if (cmpVer(APP_VERSION, v.min) < 0) { S.update = { url: v.url, must: true }; banner('Esta versión ya no es compatible. Toca aquí para actualizar.'); }
+      else if (cmpVer(APP_VERSION, v.latest) < 0) { S.update = { url: v.url }; banner('Hay una versión nueva (' + v.latest + '). Toca aquí para actualizar.'); }
+    }).catch(function () {});
+  }
+
+  // ---------- Interfaz ----------
+  function drawChip() {
+    var c = $('#chip'); if (!c) return;
+    var off = !S.online || navigator.onLine === false, txt, cls;
+    if (S.expired && !S.token) { txt = 'Inicia sesión'; cls = 'off'; }
+    else if (S.syncing) { txt = 'Sincronizando…'; cls = 'pend'; }
+    else if (off) { txt = 'Sin conexión' + (S.pending ? ' · ' + S.pending + ' pendientes' : ''); cls = 'off'; }
+    else if (S.pending) { txt = S.pending + ' por enviar'; cls = 'pend'; }
+    else { txt = 'En línea ✓'; cls = 'on'; }
+    if (S.nconf) { txt += ' · ' + S.nconf + (S.nconf === 1 ? ' choque' : ' choques'); if (cls === 'on') cls = 'pend'; }
+    c.className = 'chip ' + cls; c.innerHTML = '<span class="dot"></span>' + esc(txt);
+  }
+  function banner(t) { var b = $('#banner'); b.textContent = t; b.hidden = false; b.onclick = function () { if (S.update && S.update.url) window.open(S.update.url, '_blank'); else location.reload(); }; }
+  function tabs() {
+    var t = [['censo', 'Censo'], ['stats', 'Estadísticas']]; if (S.user.r !== 'censista') t.push(['audit', 'Auditoría']); t.push(['cuenta', 'Cuenta']);
+    $('#tabs').innerHTML = t.map(function (x) { return '<button data-tab="' + x[0] + '" class="' + (S.tab === x[0] ? 'act' : '') + '">' + x[1] + '</button>'; }).join('');
+  }
+  function render() {
+    var logged = !!(S.token && S.user);
+    $('#top').hidden = !logged; $('#tabs').hidden = !logged;
+    $('#app').className = (S.tab === 'censo' && logged) ? '' : 'narrow';
+    if (!logged) return loginView();
+    if (locked()) return lockView();
+    tabs(); drawChip();
+    if (S.tab === 'censo') return censoView();
+    if (S.tab === 'stats') return statsView();
+    if (S.tab === 'audit') return auditView();
+    return accountView();
+  }
+  function lockView() {
+    $('#top').hidden = false; $('#tabs').hidden = true; drawChip();
+    $('#app').className = 'narrow';
+    $('#app').innerHTML = '<div id="lockbox" class="login"><h1>Sesión en pausa</h1><div class="note">Pasaron más de 72 horas sin verificar tu sesión con el servidor. Conéctate a internet para continuar. <b>Tus datos siguen guardados</b> en este dispositivo.</div><button class="pri" data-act="sync-now" style="width:100%">Reintentar conexión</button><div class="err" id="le"></div></div>';
+  }
+  function loginView() {
+    var needServer = !/^https?:$/.test(location.protocol) || (location.hostname === 'localhost' && !S.base && location.port === '');
+    $('#app').innerHTML = '<div class="login"><img class="logo" src="icons/icon-192.png" width="84" height="84" alt="">' +
+      '<h1>Provisional</h1>' + (S.expired ? '<div class="note">Tu sesión venció o fue cerrada. Tus datos locales siguen guardados; inicia sesión para sincronizar.</div>' : '') +
+      '<form id="lf" class="card"><label>Usuario<input id="lu" autocomplete="username" autocapitalize="none" required></label>' +
+      '<label>Contraseña<input id="lp" type="password" autocomplete="current-password" required></label>' +
+      '<details' + (needServer ? ' open' : '') + '><summary class="mini" style="text-align:left;margin-top:12px">Servidor</summary><label>Dirección<input id="ls" value="' + esc(S.base) + '" placeholder="https://… (vacío = este sitio)" inputmode="url"></label></details>' +
+      '<div class="err" id="le"></div><button class="pri" style="width:100%">Entrar</button></form>' +
+      '<p class="mini">Demo con datos ficticios · usuarios: censista1, lider1, auditor1 · clave demo1234</p></div>';
+    $('#lf').onsubmit = function (e) {
+      e.preventDefault(); var err = $('#le'); err.textContent = '';
+      S.base = $('#ls').value.trim().replace(/\/$/, ''); ls.set('api_base', S.base);
+      api('/api/login', { method: 'POST', body: { username: $('#lu').value.trim(), password: $('#lp').value } }).then(function (j) {
+        return DB.mget('owner').then(function (owner) {
+          if (owner && owner !== j.user.u) {
+            return DB.all().then(function (a) {
+              if (a.some(function (r) { return r.dirty; })) { err.textContent = 'Hay datos sin enviar de "' + owner + '". Entra con ese usuario y sincroniza primero.'; return false; }
+              return DB.clear().then(function () { return true; });
+            });
+          }
+          return true;
+        }).then(function (ok) {
+          if (!ok) return;
+          return DB.mset('owner', j.user.u).then(function () {
+            S.token = j.token; S.user = j.user; S.expired = false; ls.set('token', j.token); ls.set('user', JSON.stringify(j.user)); ls.set('verified', String(Date.now())); ls.set('tokenAt', String(Date.now()));
+            S.tab = 'censo'; S.cur = null; S.confl = null; render(); sync(true);
+          });
+        });
+      }).catch(function (e) { err.textContent = ERR[e.message] || (e.status ? 'Error del servidor' : 'Sin conexión con el servidor. Para entrar la primera vez se necesita internet.'); });
+    };
+  }
+
+  // ----- Censo: lista y detalle -----
+  function chipsFor() {
+    var r = S.user.r;
+    var c = r === 'lider' ? [['', 'Todas'], ['revisar', 'Por revisar'], ['bloq', 'Bloqueadas'], ['choques', 'Choques']]
+      : r === 'censista' ? [['', 'Todas'], ['pend', 'Pendientes'], ['dev', 'Devueltas'], ['choques', 'Choques']] : [['', 'Todas'], ['aprob', 'Aprobadas']];
+    return '<div class="chips">' + c.map(function (x) { return '<button data-act="filter" data-f="' + x[0] + '" class="' + (S.filter === x[0] ? 'act' : '') + '">' + x[1] + '</button>'; }).join('') + '</div>';
+  }
+  function listHTML() {
+    var canNew = S.user.r !== 'auditor';
+    var head = '<h1>Censo</h1>' + (canNew ? '<button class="pri" data-act="new" style="width:100%">+ Nueva familia</button>' : '') +
+      '<div class="bar"><input id="q" type="search" placeholder="Buscar por nombre, cédula o calle  ( / )" value="' + esc(S.q) + '"></div>' + chipsFor();
+    return rowsHTML().then(function (rows) { return head + '<div id="rows">' + rows + '</div>'; });
+  }
+  function rowsHTML() {
+    if (S.filter === 'choques') return conflictsListHTML();
+    return DB.all().then(function (all) {
+      var q = S.q.toLowerCase(), f = S.filter;
+      all.sort(function (a, b) { return a.updated_at < b.updated_at ? 1 : -1; });
+      var rows = all.filter(function (r) {
+        var j = r.data.jefe, t = (j.nombres + ' ' + j.apellidos + ' ' + j.cedula + ' ' + r.data.zona + ' ' + r.data.direccion).toLowerCase();
+        if (q && t.indexOf(q) < 0) return false;
+        return f === '' || (f === 'revisar' && r.estado === 'enviado') || (f === 'bloq' && r.estado === 'bloqueado') || (f === 'pend' && (r.dirty || r.estado === 'borrador')) || (f === 'dev' && r.estado === 'devuelto') || (f === 'aprob' && r.estado === 'aprobado');
+      });
+      var total = rows.length; rows = rows.slice(0, ROWS_MAX);
+      if (!rows.length) return '<p class="mini">' + (all.length ? 'Sin resultados.' : 'Aún no hay familias. Toca "+ Nueva familia" para empezar; funciona sin internet.') + '</p>';
+      return rows.map(function (r) {
+        var j = r.data.jefe, name = (j.nombres + ' ' + j.apellidos).trim() || '(sin nombre)';
+        return '<button class="card item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="t">' + esc(name) + '</span><span class="badge ' + r.estado + '">' + r.estado + '</span>' +
+          (r.conflict || r.hasConflict ? '<span class="badge devuelto">⚠ choque</span>' : '') + (r.dirty ? '<span class="badge enviado">pendiente</span>' : '') +
+          '<div class="s">C.I. ' + esc(j.cedula || '—') + ' · ' + esc(r.data.zona || 'sin calle') + ' · ' + r.data.integrantes.length + ' integrantes</div></button>';
+      }).join('') + (total > ROWS_MAX ? '<p class="mini">Mostrando ' + ROWS_MAX + ' de ' + total + '. Usa el buscador para afinar.</p>' : '');
+    });
+  }
+  function conflictsListHTML() {
+    return api('/api/conflicts').then(function (j) {
+      if (!j.items.length) return '<p class="mini">No hay choques pendientes.</p>';
+      return j.items.map(function (c) {
+        var d = c.server_data.jefe;
+        return '<button class="card item" data-act="conflict" data-id="' + c.id + '"><span class="t">' + esc((d.nombres + ' ' + d.apellidos).trim()) + '</span><span class="badge devuelto">⚠ choque</span><div class="s">Versión de ' + esc(c.mine_user) + ' contra la de ' + esc(c.server_user) + (c.can_resolve ? '' : ' · lo decide un líder') + '</div></button>';
+      }).join('');
+    }).catch(function () { return '<p class="mini">Necesitas conexión para ver los choques.</p>'; });
+  }
+  function bindList() { var qi = $('#q'); if (qi) qi.oninput = function () { S.q = qi.value; refreshRows(); }; }
+  function refreshRows() { var el = $('#rows'); if (el) rowsHTML().then(function (h) { var e2 = $('#rows'); if (e2) e2.innerHTML = h; }); }
+  function censoView() {
+    if (S.confl) { $('#app').className = 'narrow'; return conflictView(); }
+    $('#app').className = '';
+    if (isWide()) {
+      listHTML().then(function (h) {
+        $('#app').innerHTML = '<div class="split"><section class="pane-list" id="listpane">' + h + '</section><section class="pane-detail" id="detail">' + (S.cur ? formHTML() : '<div class="empty">Elige una familia de la lista o crea una nueva.</div>') + '</section></div>';
+        bindList();
+      });
+    } else if (S.cur) { $('#app').innerHTML = formHTML(); }
+    else listHTML().then(function (h) { $('#app').innerHTML = '<section id="listpane">' + h + '</section>'; bindList(); });
+  }
+  function showDetail() {
+    if (isWide() && $('#detail')) { $('#detail').innerHTML = S.cur ? formHTML() : '<div class="empty">Elige una familia de la lista o crea una nueva.</div>'; refreshRows(); }
+    else censoView();
+  }
+  var OPT = {
+    tipo: [['casa', 'Casa'], ['apartamento', 'Apartamento'], ['rancho', 'Rancho'], ['otro', 'Otro']],
+    srv: [['si', 'Sí'], ['no', 'No'], ['intermitente', 'Intermitente']],
+    sexo: [['', '—'], ['M', 'Masculino'], ['F', 'Femenino']],
+    par: [['', '—'], ['jefe', 'Jefe de casa'], ['conyuge', 'Cónyuge'], ['hijo', 'Hijo/a'], ['padre', 'Padre/Madre'], ['hermano', 'Hermano/a'], ['otro', 'Otro']],
+    est: [['', '—'], ['ninguno', 'Ninguno'], ['primaria', 'Primaria'], ['secundaria', 'Secundaria'], ['tecnico', 'Técnico'], ['universitario', 'Universitario']]
+  };
+  function F(label, path, o) {
+    o = o || {}; var v = getPath(S.cur.data, path), a = 'data-p="' + path + '"' + (o.dis ? ' disabled' : '');
+    if (o.sel) return '<label>' + label + '<select ' + a + '>' + o.sel.map(function (x) { return '<option value="' + x[0] + '"' + (String(v) === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('') + '</select></label>';
+    return '<label>' + label + '<input ' + a + ' type="' + (o.type || 'text') + '" value="' + esc(v) + '"' + (o.im ? ' inputmode="' + o.im + '"' : '') + ' autocomplete="off"></label>';
+  }
+  function dupsHTML(r) {
+    if (!r.dups || !r.dups.length) return '';
+    var held = r.estado === 'bloqueado';
+    return '<div class="note ' + (held ? 'bad' : '') + '"><b>' + (held ? 'No se puede registrar: ya existe.' : 'Atención: este dato ya existe en otro registro.') + '</b><br>' +
+      r.dups.map(function (d) { return esc(KIND[d.kind] || d.kind) + ' ' + esc(d.value) + (d.where ? ' → ' + esc(d.where) : ''); }).join('<br>') +
+      (held ? '<br>Corrige el dato, o pide a un líder que autorice una excepción.' : '') + '</div>';
+  }
+  function formHTML() {
+    var r = S.cur, d = r.data, role = S.user.r, editable = role !== 'auditor' && !(role === 'censista' && r.estado === 'aprobado');
+    var h = '<button class="ghost hide-wide" data-act="back">← Volver</button><h1>' + (r.version ? 'Familia' : 'Nueva familia') + ' <span class="badge ' + r.estado + '">' + r.estado + '</span></h1>';
+    if (r.estado === 'devuelto' && r.observacion) h += '<div class="note">Devuelto por el líder: ' + esc(r.observacion) + '</div>';
+    if (r.syncError) h += '<div class="note bad">' + esc(r.syncError) + '</div>';
+    h += dupsHTML(r);
+    if (r.conflict || r.hasConflict) h += '<div class="card"><b>⚠ Choque de versiones</b><p class="mini" style="text-align:left">Esta familia se modificó en dos lugares. Ninguna versión se pierde: tú eliges cuál queda.</p>' + (r.conflict ? '<button class="pri" data-act="conflict" data-id="' + r.conflict.id + '" style="width:100%">Ver las dos versiones y elegir</button>' : '') + '</div>';
+    h += '<fieldset ' + (editable ? '' : 'disabled') + '><h2>VIVIENDA</h2><div class="card">' +
+      F('Calle / sector', 'zona', { dis: role !== 'lider' }) + F('Dirección o referencia', 'direccion') + F('Tipo de vivienda', 'tipo', { sel: OPT.tipo }) +
+      '<div class="row3">' + ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return F(k[0].toUpperCase() + k.slice(1), 'servicios.' + k, { sel: OPT.srv }); }).join('') + '</div></div>' +
+      '<h2>JEFE DE CASA</h2><div class="card">' + F('Cédula', 'jefe.cedula', { im: 'numeric' }) + '<div class="row">' + F('Nombres', 'jefe.nombres') + F('Apellidos', 'jefe.apellidos') + '</div><div class="row">' + F('Teléfono', 'jefe.telefono', { type: 'tel' }) + F('Correo (opcional)', 'jefe.correo', { type: 'email' }) + '</div>' + F('Programas sociales (opcional)', 'programas') + '</div>' +
+      '<h2>INTEGRANTES (' + d.integrantes.length + ')</h2>';
+    d.integrantes.forEach(function (p, i) {
+      var b = 'integrantes.' + i + '.';
+      h += '<div class="card"><div class="row">' + F('Nombres', b + 'nombres') + F('Apellidos', b + 'apellidos') + '</div><div class="row">' + F('Fecha de nacimiento', b + 'fnac', { type: 'date' }) + F('Sexo', b + 'sexo', { sel: OPT.sexo }) + '</div>' +
+        '<div class="row">' + F('Parentesco', b + 'parentesco', { sel: OPT.par }) + F('Cédula (si tiene)', b + 'cedula', { im: 'numeric' }) + '</div><div class="row">' + F('Nivel de estudio', b + 'estudio', { sel: OPT.est }) + F('Ocupación', b + 'ocupacion') + '</div>' +
+        F('Condición de salud (opcional)', b + 'salud') + (editable ? '<button class="bad" data-act="del" data-i="' + i + '" style="margin-top:10px">Quitar integrante</button>' : '') + '</div>';
+    });
+    h += (editable ? '<button data-act="add" style="width:100%">+ Agregar integrante</button>' : '') + '</fieldset><p id="saved" class="saved" style="margin-top:14px">' + (r.dirty ? 'Guardado en este dispositivo ✓' : 'Sincronizado ✓') + '</p><div class="err" id="fe"></div>';
+    if (editable && role !== 'auditor') h += '<button class="pri" data-act="ready" style="width:100%">' + (r.ready && r.estado !== 'devuelto' && r.estado !== 'bloqueado' ? 'Marcado como completo ✓' : 'Completar y enviar') + '</button>';
+    if (role === 'lider' && !r.dirty && r.version) {
+      if (r.estado === 'enviado') h += '<h2>REVISIÓN</h2><div class="card"><label>Observación (obligatoria para devolver)<textarea id="obs" rows="2"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="approve">Aprobar</button></div></div>';
+      if (r.estado === 'bloqueado') h += '<h2>EXCEPCIÓN</h2><div class="card"><label>Motivo para autorizar el dato repetido (queda en la bitácora)<textarea id="obs" rows="2" placeholder="Ej.: dos familias viven en la misma casa"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="exception">Autorizar excepción</button></div></div>';
+    }
+    return h;
+  }
+
+  // ----- Choques: las dos versiones lado a lado -----
+  function summ(d) {
+    var j = d.jefe || {}, sv = d.servicios || {};
+    return [['Calle', d.zona], ['Dirección', d.direccion], ['Tipo', d.tipo], ['Servicios (agua/luz/gas/aseo/internet)', ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return sv[k] || '—'; }).join(' / ')],
+      ['Jefe', ((j.nombres || '') + ' ' + (j.apellidos || '')).trim()], ['Cédula del jefe', j.cedula], ['Teléfono', j.telefono], ['Correo', j.correo], ['Programas sociales', d.programas],
+      ['Integrantes', (d.integrantes || []).map(function (p) { return ((p.nombres || '') + ' ' + (p.apellidos || '')).trim() + (p.fnac ? ' (' + p.fnac + ')' : ''); }).join('; ')]];
+  }
+  function openConflict(id) {
+    api('/api/conflicts').then(function (j) {
+      var c = j.items.filter(function (x) { return String(x.id) === String(id); })[0];
+      if (!c) { var e = $('#fe') || $('#rows'); if (e) { if (e.id === 'fe') e.textContent = 'Este choque ya fue resuelto.'; } return sync(true); }
+      S.confl = c; pushView(true); render();
+    }).catch(function () { var e = $('#fe'); if (e) e.textContent = 'Necesitas conexión para resolver choques.'; });
+  }
+  function conflictView() {
+    var c = S.confl, a = summ(c.server_data), b = summ(c.mine_data), mine = S.user.u === c.mine_user;
+    function col(title, rows, other) { return '<div class="col"><h3>' + title + '</h3>' + rows.map(function (x, i) { return '<div class="f' + (String(x[1] || '') !== String(other[i][1] || '') ? ' diff' : '') + '"><b>' + esc(x[0]) + '</b>' + esc(x[1] || '—') + '</div>'; }).join('') + '</div>'; }
+    $('#app').innerHTML = '<button class="ghost" data-act="back">← Volver</button><h1>Choque de versiones</h1>' +
+      '<div class="note">Esta familia se modificó en dos lugares a la vez. <b>Ninguna versión se borra</b>: elige cuál queda. Lo marcado en ámbar es lo que cambia.</div>' +
+      '<div class="cmp">' + col('Guardada en el servidor<br><span class="mini" style="text-align:left;margin:0">por ' + esc(c.server_user) + ' (' + esc(c.server_role) + ')</span>', a, b) + col((mine ? 'La mía' : 'La otra versión') + '<br><span class="mini" style="text-align:left;margin:0">por ' + esc(c.mine_user) + '</span>', b, a) + '</div>' +
+      (c.can_resolve ? '<div class="bar"><button data-act="resolve" data-c="server">Dejar la del servidor</button><button class="pri" data-act="resolve" data-c="mine">Usar la otra versión</button></div>' : '<div class="note">Este choque lo decide un líder, porque el otro cambio lo hizo un líder.</div>') +
+      '<div class="err" id="ce"></div>';
+  }
+  function doResolve(choose) {
+    var c = S.confl, err = $('#ce'); if (err) err.textContent = '';
+    api('/api/resolve', { method: 'POST', body: { conflict_id: c.id, choose: choose } }).then(function (j) {
+      return getRec(j.item.id).then(function (l) { return DB.put(fromServer(j.item, l || null)); }).then(function () { if (S.cur && S.cur.id === j.item.id) S.cur = null; closeAll(); sync(true); });
+    }).catch(function (e) { if (err) err.textContent = ERR[e.message] || (e.status ? 'No se pudo resolver' : 'Necesitas conexión para resolver.'); });
+  }
+
+  // ----- Estadísticas, auditoría, cuenta -----
+  function statsView() {
+    DB.all().then(function (all) {
+      var por = {}, personas = 0, sexo = { M: 0, F: 0 }, y = new Date().getFullYear(), edad = { '0-17': 0, '18-59': 0, '60+': 0 };
+      all.forEach(function (r) {
+        por[r.estado] = (por[r.estado] || 0) + 1;
+        r.data.integrantes.forEach(function (p) {
+          personas++; if (p.sexo === 'M' || p.sexo === 'F') sexo[p.sexo]++;
+          var a = p.fnac ? y - Number(String(p.fnac).slice(0, 4)) : NaN;
+          if (a >= 0 && a < 18) edad['0-17']++; else if (a >= 18 && a < 60) edad['18-59']++; else if (a >= 60) edad['60+']++;
+        });
+      });
+      var kv = function (k, v) { return '<div class="kv"><span>' + k + '</span><b>' + v + '</b></div>'; };
+      var mine = '<h2>EN ESTE DISPOSITIVO (calculado sin conexión)</h2><div class="card">' + kv('Familias', all.length) + ['borrador', 'enviado', 'bloqueado', 'devuelto', 'aprobado'].map(function (e) { return kv('  ' + e, por[e] || 0); }).join('') +
+        kv('Personas', personas) + kv('Hombres / Mujeres', sexo.M + ' / ' + sexo.F) + kv('Edad 0-17 · 18-59 · 60+', edad['0-17'] + ' · ' + edad['18-59'] + ' · ' + edad['60+']) + '</div>';
+      $('#app').innerHTML = '<h1>Estadísticas</h1>' + mine + '<div id="pub"></div>';
+      var draw = function (s, cached) {
+        $('#pub').innerHTML = '<h2>PÚBLICAS (SOLO DATOS APROBADOS)</h2>' + (cached ? '<div class="note">Sin conexión: última versión guardada.</div>' : '') +
+          '<div class="card">' + kv('Hogares aprobados', s.hogares) + kv('Personas', s.personas) + kv('Hombres', s.sexo.M) + kv('Mujeres', s.sexo.F) +
+          Object.keys(s.edad).map(function (k) { return kv('Edad ' + k, s.edad[k]); }).join('') + '</div><p class="mini">Los grupos menores a 5 se ocultan para proteger la privacidad. Este cálculo lo hace el servidor para no exponer datos personales.</p>';
+      };
+      api('/api/stats').then(function (s) { ls.set('stats', JSON.stringify(s)); draw(s, false); }).catch(function () { var c = ls.get('stats'); if (c) draw(JSON.parse(c), true); else $('#pub').innerHTML = '<p class="mini">Las estadísticas públicas necesitan conexión la primera vez.</p>'; });
+    });
+  }
+  function auditView() {
+    $('#app').innerHTML = '<h1>Auditoría</h1><p class="mini">Cargando…</p>';
+    api('/api/audit').then(function (j) {
+      $('#app').innerHTML = '<h1>Auditoría</h1><div class="note">' + (j.integrity.ok ? 'Integridad de la bitácora verificada ✓ (' + j.integrity.entries + ' registros)' : '⚠ La bitácora fue alterada (registro ' + j.integrity.broken_at + ')') + '</div>' +
+        j.items.map(function (x) { return '<div class="card"><b>' + esc(x.action) + '</b> · ' + esc(x.user) + '<div class="s mini" style="text-align:left">' + esc(new Date(x.ts).toLocaleString()) + ' · ' + esc(x.entity.slice(0, 8)) + ' ' + esc(x.detail) + '</div></div>'; }).join('');
+    }).catch(function () { $('#app').innerHTML = '<h1>Auditoría</h1><p class="mini">Requiere conexión con el servidor.</p>'; });
+  }
+  function accountView() {
+    var isL = S.user.r === 'lider';
+    $('#app').innerHTML = '<h1>Cuenta</h1><div class="card"><div class="kv"><span>Usuario</span><b>' + esc(S.user.n) + '</b></div><div class="kv"><span>Rol</span><b>' + esc(S.user.r) + '</b></div><div class="kv"><span>Calle</span><b>' + esc(S.user.z) + '</b></div>' +
+      '<div class="kv"><span>Última sincronización</span><b>' + (S.lastSync ? esc(new Date(S.lastSync).toLocaleString()) : 'nunca') + '</b></div><div class="kv"><span>Pendientes de enviar</span><b>' + S.pending + '</b></div><div class="kv"><span>Versión de la app</span><b>' + esc(APP_VERSION) + '</b></div></div>' +
+      '<div class="bar"><button class="pri" data-act="sync">Sincronizar ahora</button><button class="bad" data-act="logout">Cerrar sesión</button></div><div class="err" id="ae"></div>' +
+      '<h2>CAMBIAR MI CLAVE</h2><form id="pf" class="card"><label>Clave actual<input id="p1" type="password" autocomplete="current-password"></label><label>Clave nueva (mínimo 8)<input id="p2" type="password" autocomplete="new-password"></label><button style="margin-top:12px;width:100%">Cambiar clave</button><div class="err" id="pe"></div></form>' +
+      (isL ? '<h2>USUARIOS</h2><div id="ulist" class="card"><p class="mini">Cargando…</p></div><form id="uf" class="card"><b>Nuevo usuario</b><div class="row"><label>Usuario<input id="u1" autocapitalize="none"></label><label>Nombre<input id="u2"></label></div><div class="row"><label>Rol<select id="u3"><option value="censista">Censista</option><option value="lider">Líder</option><option value="auditor">Auditor</option></select></label><label>Calle (censista)<input id="u4"></label></div><label>Clave inicial (mínimo 8)<input id="u5" type="password" autocomplete="new-password"></label><button class="pri" style="margin-top:12px;width:100%">Crear usuario</button><div class="err" id="ue"></div></form>' : '') +
+      '<p class="mini">Provisional v' + esc(APP_VERSION) + ' · prototipo con datos ficticios</p>';
+    $('#pf').onsubmit = function (e) {
+      e.preventDefault(); var pe = $('#pe'); pe.textContent = '';
+      api('/api/password', { method: 'POST', body: { current: $('#p1').value, next: $('#p2').value } }).then(function () { pe.style.color = 'var(--ok)'; pe.textContent = 'Clave cambiada ✓'; $('#p1').value = ''; $('#p2').value = ''; })
+        .catch(function (x) { pe.style.color = ''; pe.textContent = ERR[x.message] || 'No se pudo cambiar (¿hay conexión?)'; });
+    };
+    if (isL) {
+      var loadUsers = function () {
+        api('/api/users').then(function (j) {
+          $('#ulist').innerHTML = j.items.map(function (u) {
+            return '<div class="kv"><span>' + esc(u.username) + ' · ' + esc(u.role) + (u.role === 'censista' ? ' · ' + esc(u.zona) : '') + (u.active ? '' : ' · <b style="color:var(--bad)">desactivado</b>') + '</span>' +
+              (u.username === S.user.u ? '' : '<button class="ghost" style="min-height:36px;padding:2px 12px" data-act="uactive" data-u="' + esc(u.username) + '" data-a="' + (u.active ? 0 : 1) + '">' + (u.active ? 'Desactivar' : 'Activar') + '</button>') + '</div>';
+          }).join('');
+        }).catch(function () { $('#ulist').innerHTML = '<p class="mini">Requiere conexión.</p>'; });
+      };
+      loadUsers(); S.reloadUsers = loadUsers;
+      $('#uf').onsubmit = function (e) {
+        e.preventDefault(); var ue = $('#ue'); ue.textContent = '';
+        api('/api/users', { method: 'POST', body: { username: $('#u1').value, name: $('#u2').value, role: $('#u3').value, zona: $('#u4').value, password: $('#u5').value } })
+          .then(function () { $('#uf').reset(); loadUsers(); }).catch(function (x) { ue.textContent = ERR[x.message] || 'No se pudo crear (¿hay conexión?)'; });
+      };
+    }
+  }
+
+  // ---------- Navegación: botón atrás de Android, Escape en PC ----------
+  function pushView(force) { if (force || !isWide()) { try { history.pushState({ v: 1 }, ''); S.depth++; } catch (e) {} } }
+  function closeAll() {
+    S.cur = null; S.confl = null;
+    if (S.depth > 0) { var d = S.depth; S.depth = 0; S.skip = true; try { history.go(-d); } catch (e) { S.skip = false; } }
+    render();
+  }
+  function goBack() { if (S.depth > 0) history.back(); else { S.confl = null; S.cur = null; flush().then(render); } }
+  window.addEventListener('popstate', function () {
+    if (S.skip) { S.skip = false; return; }
+    S.depth = Math.max(0, S.depth - 1);
+    if (S.confl) S.confl = null; else S.cur = null;
+    flush().then(render);
+  });
+  if (mq.addEventListener) mq.addEventListener('change', function () { if (S.token) render(); }); else if (mq.addListener) mq.addListener(function () { if (S.token) render(); });
+
+  // ---------- Eventos ----------
+  document.addEventListener('input', function (e) {
+    var p = e.target.getAttribute && e.target.getAttribute('data-p');
+    if (p && S.cur) { setPath(S.cur.data, p, e.target.value); touch(S.cur); }
+  });
+  document.addEventListener('keydown', function (e) {
+    var tag = (e.target.tagName || '').toLowerCase(), typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+    if (e.key === '/' && !typing && S.token && S.tab === 'censo' && !S.cur) { var q = $('#q'); if (q) { e.preventDefault(); q.focus(); } }
+    else if (e.key === 'Escape' && (S.cur || S.confl) && !(isWide() && !S.confl)) goBack();
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && S.cur) { e.preventDefault(); flush(); }
+  });
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest ? e.target.closest('[data-act],[data-tab],#chip') : null; if (!t) return;
+    if (t.id === 'chip') { if (!S.token) { render(); return; } sync(true); return; }
+    if (t.dataset.tab) { flush().then(function () { S.tab = t.dataset.tab; S.cur = null; S.confl = null; render(); }); return; }
+    var a = t.dataset.act, err = function (m) { var x = $('#fe') || $('#ae') || $('#ce') || $('#le'); if (x) x.textContent = m; };
+    if (a === 'new') { S.cur = newRec(); DB.put(S.cur).then(function () { pushView(); showDetail(); }); }
+    else if (a === 'open') { flush().then(function () { return DB.get(t.dataset.id); }).then(function (r) { var had = !!S.cur; S.cur = r; if (!had) pushView(); showDetail(); }); }
+    else if (a === 'back') { goBack(); }
+    else if (a === 'filter') { S.filter = t.dataset.f; censoView(); }
+    else if (a === 'conflict') { openConflict(t.dataset.id); }
+    else if (a === 'resolve') { doResolve(t.dataset.c); }
+    else if (a === 'add') { S.cur.data.integrantes.push({ nombres: '', apellidos: '', fnac: '', sexo: '', parentesco: '', cedula: '', estudio: '', ocupacion: '', salud: '' }); touch(S.cur); flush().then(showDetail); }
+    else if (a === 'del') { S.cur.data.integrantes.splice(Number(t.dataset.i), 1); touch(S.cur); flush().then(showDetail); }
+    else if (a === 'ready') {
+      var d = S.cur.data, ced = digits(d.jefe.cedula);
+      if (ced.length < 6 || ced.length > 9) return err('La cédula del jefe debe tener entre 6 y 9 dígitos.');
+      if (!d.jefe.nombres.trim() || !d.direccion.trim()) return err('Faltan el nombre del jefe o la dirección.');
+      DB.all().then(function (all) {
+        var dups = S.user.r === 'censista' ? localDups(S.cur, all) : [];
+        if (dups.length) return err('No se puede enviar: ya existe ' + dups.map(function (x) { return (KIND[x.kind] || x.kind).toLowerCase() + ' ' + x.value + (x.where ? ' (' + x.where + ')' : ''); }).join(', ') + '. Corrígelo o pide a un líder una excepción.');
+        S.cur.ready = true; S.cur.estado = S.cur.estado === 'bloqueado' ? 'bloqueado' : 'enviado'; touch(S.cur);
+        flush().then(function () { if (isWide()) { S.cur = null; showDetail(); } else closeAll(); sync(true); });
+      });
+    }
+    else if (a === 'approve' || a === 'return' || a === 'exception') {
+      var obs = ($('#obs') || {}).value || '', accion = a === 'approve' ? 'aprobar' : a === 'return' ? 'devolver' : 'excepcion';
+      flush().then(function () { return S.cur.dirty ? sync(true) : null; }).then(function () {
+        if (S.cur.dirty) return err('Primero hay que sincronizar los cambios (revisa la conexión).');
+        return api('/api/review', { method: 'POST', body: { id: S.cur.id, accion: accion, observacion: obs } }).then(function () { return pull(); }).then(function () { if (isWide()) { S.cur = null; showDetail(); } else closeAll(); });
+      }).catch(function (e) { err(ERR[e.message] || (e.status ? 'No se pudo completar' : 'Necesitas conexión para revisar.')); });
+    }
+    else if (a === 'sync' || a === 'sync-now') { sync(true).then(function () { if (S.tab === 'cuenta') accountView(); }); }
+    else if (a === 'uactive') { api('/api/users/active', { method: 'POST', body: { username: t.dataset.u, active: t.dataset.a === '1' } }).then(function () { if (S.reloadUsers) S.reloadUsers(); }).catch(function (x) { err(ERR[x.message] || 'No se pudo cambiar'); }); }
+    else if (a === 'logout') {
+      refreshPending().then(function () {
+        if (S.pending && !confirm('Hay ' + S.pending + ' registros sin enviar. Siguen guardados en este dispositivo, pero conviene sincronizar antes. ¿Salir?')) return;
+        S.token = null; S.expired = false; ls.del('token'); S.cur = null; S.confl = null; render();
+      });
+    }
+  });
+  window.addEventListener('online', function () { S.online = true; drawChip(); if (S.token) sync(true); });
+  window.addEventListener('offline', function () { S.online = false; drawChip(); });
+  window.addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', function () { if (document.hidden) flush(); else scheduleSync(); });
+  setInterval(function () { if (S.token && !S.cur && !S.confl) sync(); }, 60000);
+
+  // ---------- Inicio ----------
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    var hadCtl = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', function () { if (hadCtl) { S.update = null; banner('Hay una actualización lista. Toca aquí para recargar.'); } });
+    navigator.serviceWorker.register('sw.js').catch(function () {});
+  }
+  window.__prov = { S: S, DB: DB, sync: sync };
+  render(); refreshPending(); if (S.token) scheduleSync();
+})();
