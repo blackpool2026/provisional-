@@ -8,7 +8,7 @@ let win;
 function createWindow() {
   win = new BrowserWindow({
     width: 1200, height: 800, minWidth: 360, minHeight: 600,
-    backgroundColor: '#0B0B10', title: 'Provisional',
+    backgroundColor: '#050908', title: 'Provisional',
     icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
   });

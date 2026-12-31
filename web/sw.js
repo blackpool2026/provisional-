@@ -1,5 +1,5 @@
 // Service worker: la app abre sin internet. Subir VERSION cuando cambie el código.
-const VERSION = 'provisional-v3';
+const VERSION = 'provisional-v4';
 const SHELL = ['./', 'index.html', 'config.js', 'app.js', 'styles.css', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

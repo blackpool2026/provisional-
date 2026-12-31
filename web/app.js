@@ -43,7 +43,14 @@
   })();
 
   // ---------- Estado ----------
-  var cfg = window.PROVISIONAL_CONFIG || {}, APP_VERSION = cfg.appVersion || '0.2.0', LIMIT72 = 72 * 3600e3, ROWS_MAX = 200;
+  function applyPrefs() {
+    var t = ls.get('theme') || 'dark', eff = t === 'auto' ? ((window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark') : t;
+    document.documentElement.setAttribute('data-theme', eff);
+    var m = document.querySelector('meta[name=theme-color]'); if (m) m.setAttribute('content', eff === 'light' ? '#EDF5F1' : '#050908');
+    document.body.classList.toggle('compact', ls.get('compact') === '1');
+  }
+  applyPrefs();
+  var cfg = window.PROVISIONAL_CONFIG || {}, APP_VERSION = cfg.appVersion || '0.4.0', LIMIT72 = 72 * 3600e3, ROWS_MAX = 200;
   var S = {
     base: ls.get('api_base') != null ? ls.get('api_base') : (cfg.apiBase || ''),
     token: ls.get('token'), user: null, tab: 'censo', cur: null, confl: null, q: '', filter: '', online: navigator.onLine !== false,
@@ -231,17 +238,25 @@
     censo: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
     stats: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
     audit: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
-    cuenta: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>'
+    cuenta: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>', users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 3-5.5 6.5-5.5s6.5 1.9 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14.8c2 .7 3.5 2.2 3.5 5.2"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    check: '<circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.7 2.7L16 9.5"/>', user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
+    lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>', arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>', home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>'
   };
   function ico(k) { return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">' + (ICON[k] || '') + '</svg>'; }
   function tabs() {
-    var t = [['censo', 'Inicio'], ['stats', 'Cifras']]; if (S.user.r !== 'censista') t.push(['audit', 'Auditoría']); t.push(['cuenta', 'Cuenta']);
-    $('#tabs').innerHTML = t.map(function (x) { return '<button data-tab="' + x[0] + '" class="' + (S.tab === x[0] ? 'act' : '') + '">' + ico(x[0]) + '<span>' + x[1] + '</span></button>'; }).join('');
+    var t = [['censo', 'Inicio'], ['stats', 'Cifras']]; if (S.user.r !== 'censista') t.push(['audit', 'Auditoría']); t.push(['cuenta', 'Ajustes']);
+    var canNew = S.user.r !== 'auditor';
+    $('#tabs').innerHTML = t.map(function (x, i) {
+      return (canNew && i === 2 ? '<button class="fab" type="button" data-act="new" aria-label="Nueva familia" title="Nueva familia">' + ico('plus') + '</button>' : '') +
+        '<button class="tab ' + (S.tab === x[0] ? 'act' : '') + '" data-tab="' + x[0] + '" title="' + x[1] + '">' + ico(x[0]) + '<span>' + x[1] + '</span></button>';
+    }).join('');
   }
   function render() {
     var logged = !!(S.token && S.user);
-    $('#top').hidden = !logged; $('#tabs').hidden = !logged;
-    $('#app').className = (S.tab === 'censo' && logged) ? '' : 'narrow';
+    $('#top').hidden = !logged; $('#tabs').hidden = !logged; document.body.classList.toggle('auth', !logged);
+    $('#app').className = (S.tab === 'censo' && logged) ? '' : (S.tab === 'audit' ? 'narrow' : 'mid');
     if (!logged) return loginView();
     if (locked()) return lockView();
     tabs(); drawChip();
@@ -253,17 +268,17 @@
   function lockView() {
     $('#top').hidden = false; $('#tabs').hidden = true; drawChip();
     $('#app').className = 'narrow';
-    $('#app').innerHTML = '<div id="lockbox" class="login"><h1>Sesión en pausa</h1><div class="note">Pasaron más de 72 horas sin verificar tu sesión con el servidor. Conéctate a internet para continuar. <b>Tus datos siguen guardados</b> en este dispositivo.</div><button class="pri" data-act="sync-now" style="width:100%">Reintentar conexión</button><div class="err" id="le"></div></div>';
+    $('#app').innerHTML = '<div class="loginwrap"><div id="lockbox" class="login"><h1>Sesión en pausa</h1><div class="note">Pasaron más de 72 horas sin verificar tu sesión con el servidor. Conéctate a internet para continuar. <b>Tus datos siguen guardados</b> en este dispositivo.</div><button class="pri" data-act="sync-now" style="width:100%">Reintentar conexión</button><div class="err" id="le"></div></div></div>';
   }
   function loginView() {
     var needServer = !/^https?:$/.test(location.protocol) || (location.hostname === 'localhost' && !S.base && location.port === '');
-    $('#app').innerHTML = '<div class="login"><img class="logo" src="icons/icon-192.png" width="84" height="84" alt="">' +
-      '<h1>Provisional</h1>' + (S.expired ? '<div class="note">Tu sesión venció o fue cerrada. Tus datos locales siguen guardados; inicia sesión para sincronizar.</div>' : '') +
-      '<form id="lf" class="card"><label>Usuario<input id="lu" autocomplete="username" autocapitalize="none" required></label>' +
-      '<label>Contraseña<input id="lp" type="password" autocomplete="current-password" required></label>' +
-      '<details' + (needServer ? ' open' : '') + '><summary class="mini" style="text-align:left;margin-top:12px">Servidor</summary><label>Dirección<input id="ls" value="' + esc(S.base) + '" placeholder="https://… (vacío = este sitio)" inputmode="url"></label></details>' +
-      '<div class="err" id="le"></div><button class="pri" style="width:100%">Entrar</button></form>' +
-      '<p class="mini">Demo con datos ficticios · usuarios: censista1, lider1, auditor1 · clave demo1234</p></div>';
+    $('#app').innerHTML = '<div class="loginwrap"><div class="login"><div class="logotile"><img src="icons/icon-192.png" width="72" height="72" alt=""></div>' +
+      '<h1>Provisional</h1><div class="sub">Censo comunitario</div>' + (S.expired ? '<div class="note">Tu sesión venció o fue cerrada. Tus datos locales siguen guardados; inicia sesión para sincronizar.</div>' : '') +
+      '<form id="lf" class="card"><div class="fld">' + ico('user') + '<input id="lu" aria-label="Usuario" placeholder="Usuario" autocomplete="username" autocapitalize="none" required></div>' +
+      '<div class="fld">' + ico('lock') + '<input id="lp" aria-label="Contraseña" placeholder="Contraseña" type="password" autocomplete="current-password" required><button type="button" class="eye" data-act="eye" aria-label="Mostrar contraseña">' + ico('eye') + '</button></div>' +
+      '<details' + (needServer ? ' open' : '') + '><summary>Servidor</summary><label>Dirección<input id="ls" value="' + esc(S.base) + '" placeholder="https://… (vacío = este sitio)" inputmode="url"></label></details>' +
+      '<div class="err" id="le"></div><button class="pri go"><span>Entrar</span><span class="arr">' + ico('arrow') + '</span></button></form>' +
+      '<p class="mini">Demo con datos ficticios · usuarios: censista1, lider1, auditor1 · clave demo1234</p><div class="tag">Offline · Seguro · Comunitario</div></div></div>';
     $('#lf').onsubmit = function (e) {
       e.preventDefault(); var err = $('#le'); err.textContent = '';
       S.base = $('#ls').value.trim().replace(/\/$/, ''); ls.set('api_base', S.base);
@@ -299,16 +314,25 @@
     return DB.all().then(function (all) {
       var c = { t: all.length, p: 0, r: 0, a: 0 };
       all.forEach(function (r) { if (r.dirty || r.estado === 'borrador') c.p++; if (r.estado === 'enviado') c.r++; if (r.estado === 'aprobado') c.a++; });
-      var k = function (n, l, cl) { return '<div class="kpi ' + cl + '"><b>' + n + '</b><span>' + l + '</span></div>'; };
-      return '<div class="kpis">' + k(c.t, 'Familias', '') + k(c.p, 'Pendientes', 'amb') + k(c.r, 'Por revisar', '') + k(c.a, 'Aprobadas', 'ok') + '</div>';
+      var k = function (n, l, cl, ic) { return '<div class="kpi ' + cl + '"><div class="ki">' + ico(ic) + '</div><div><b>' + n + '</b><span class="l">' + l + '</span></div></div>'; };
+      return '<div class="kpis">' + k(c.t, 'Familias', 'k1', 'users') + k(c.p, 'Pendientes', 'k2', 'clock') + k(c.r, 'Por revisar', 'k3', 'eye') + k(c.a, 'Aprobadas', 'k4', 'check') + '</div>';
     });
   }
-  function listHTML() {
+  function emptyDetail() {
     var canNew = S.user.r !== 'auditor';
-    var head = '<div class="hello"><div><small>' + greet() + '</small><h1>' + esc(S.user.n || '') + '</h1></div><span class="role">' + esc(S.user.r) + '</span></div>' +
-      '<div id="kpis"></div>' + (canNew ? '<button class="pri" data-act="new" style="width:100%">+ Nueva familia</button>' : '') +
-      '<div class="bar"><input id="q" type="search" placeholder="Buscar por nombre, cédula o calle" value="' + esc(S.q) + '"></div>' + chipsFor();
-    return Promise.all([rowsHTML(), kpisHTML()]).then(function (a) { return head.replace('<div id="kpis"></div>', '<div id="kpis">' + a[1] + '</div>') + '<div id="rows">' + a[0] + '</div>'; });
+    return '<div class="empty"><div class="big">' + ico('users') + '</div><b>Ninguna familia abierta</b><span>Elige una familia de la lista' + (canNew ? ' o crea una nueva.' : '.') + '</span>' + (canNew ? '<button class="pri sm" data-act="new">+ Nueva familia</button>' : '') + '</div>';
+  }
+  function topHTML(kp) {
+    var canNew = S.user.r !== 'auditor';
+    return '<div class="pagehead"><div><small>' + greet() + '</small><h1>' + esc(S.user.n || '') + '</h1></div><div class="acts"><span class="role">' + esc(S.user.r) + '</span>' +
+      (canNew ? '<button class="pri sm wideonly" data-act="new" style="align-items:center">+ Nueva familia</button>' : '') + '</div></div><div id="kpis">' + kp + '</div>';
+  }
+  function listBodyHTML() {
+    var head = '<div class="bar"><input id="q" type="search" placeholder="Buscar por nombre, cédula o calle" value="' + esc(S.q) + '"></div>' + chipsFor();
+    return rowsHTML().then(function (rows) { return head + '<div id="rows">' + rows + '</div>'; });
+  }
+  function listHTML() {
+    return Promise.all([kpisHTML(), listBodyHTML()]).then(function (a) { return { top: topHTML(a[0]), body: a[1] }; });
   }
   function rowsHTML() {
     if (S.filter === 'choques') return conflictsListHTML();
@@ -324,8 +348,8 @@
       if (!rows.length) return '<p class="mini">' + (all.length ? 'Sin resultados.' : 'Aún no hay familias. Toca "+ Nueva familia" para empezar; funciona sin internet.') + '</p>';
       return rows.map(function (r) {
         var j = r.data.jefe, name = (j.nombres + ' ' + j.apellidos).trim() || '(sin nombre)';
-        return '<button class="card item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="av">' + esc((name.charAt(0) || '?').toUpperCase()) + '</span><span class="t">' + esc(name) + '</span><span class="badge ' + r.estado + '">' + r.estado + '</span>' +
-          (r.conflict || r.hasConflict ? '<span class="badge devuelto">⚠ choque</span>' : '') + (r.dirty ? '<span class="badge enviado">pendiente</span>' : '') +
+        return '<button class="item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="av">' + (/[A-Za-z0-9\u00C0-\u017F]/.test(name.charAt(0)) ? esc(name.charAt(0).toUpperCase()) : ico('home')) + '</span><span class="t">' + esc(name) + '</span><span class="badge ' + r.estado + '">' + r.estado + '</span>' +
+          (r.conflict || r.hasConflict ? '<span class="badge devuelto">⚠ choque</span>' : '') + (r.dirty ? '<span class="badge pend">pendiente</span>' : '') +
           '<div class="s">C.I. ' + esc(j.cedula || '—') + ' · ' + esc(r.data.zona || 'sin calle') + ' · ' + r.data.integrantes.length + ' integrantes</div></button>';
       }).join('') + (total > ROWS_MAX ? '<p class="mini">Mostrando ' + ROWS_MAX + ' de ' + total + '. Usa el buscador para afinar.</p>' : '');
     });
@@ -335,7 +359,7 @@
       if (!j.items.length) return '<p class="mini">No hay choques pendientes.</p>';
       return j.items.map(function (c) {
         var d = c.server_data.jefe;
-        return '<button class="card item" data-act="conflict" data-id="' + c.id + '"><span class="t">' + esc((d.nombres + ' ' + d.apellidos).trim()) + '</span><span class="badge devuelto">⚠ choque</span><div class="s">Versión de ' + esc(c.mine_user) + ' contra la de ' + esc(c.server_user) + (c.can_resolve ? '' : ' · lo decide un líder') + '</div></button>';
+        return '<button class="item" data-act="conflict" data-id="' + c.id + '"><span class="t">' + esc((d.nombres + ' ' + d.apellidos).trim()) + '</span><span class="badge devuelto">⚠ choque</span><div class="s">Versión de ' + esc(c.mine_user) + ' contra la de ' + esc(c.server_user) + (c.can_resolve ? '' : ' · lo decide un líder') + '</div></button>';
       }).join('');
     }).catch(function () { return '<p class="mini">Necesitas conexión para ver los choques.</p>'; });
   }
@@ -346,14 +370,14 @@
     $('#app').className = '';
     if (isWide()) {
       listHTML().then(function (h) {
-        $('#app').innerHTML = '<div class="split"><section class="pane-list" id="listpane">' + h + '</section><section class="pane-detail" id="detail">' + (S.cur ? formHTML() : '<div class="empty">Elige una familia de la lista o crea una nueva.</div>') + '</section></div>';
+        $('#app').innerHTML = h.top + '<div class="split"><section class="panel pane-list" id="listpane">' + h.body + '</section><section class="pane-detail" id="detail">' + (S.cur ? formHTML() : emptyDetail()) + '</section></div>';
         bindList();
       });
     } else if (S.cur) { $('#app').innerHTML = formHTML(); }
-    else listHTML().then(function (h) { $('#app').innerHTML = '<section id="listpane">' + h + '</section>'; bindList(); });
+    else listHTML().then(function (h) { $('#app').innerHTML = h.top + '<section id="listpane">' + h.body + '</section>'; bindList(); });
   }
   function showDetail() {
-    if (isWide() && $('#detail')) { $('#detail').innerHTML = S.cur ? formHTML() : '<div class="empty">Elige una familia de la lista o crea una nueva.</div>'; refreshRows(); }
+    if (isWide() && $('#detail')) { $('#detail').innerHTML = S.cur ? formHTML() : emptyDetail(); refreshRows(); }
     else censoView();
   }
   var OPT = {
@@ -445,11 +469,11 @@
         });
       });
       var kv = function (k, v) { return '<div class="kv"><span>' + k + '</span><b>' + v + '</b></div>'; };
-      var mine = '<h2>EN ESTE DISPOSITIVO (calculado sin conexión)</h2><div class="card">' + kv('Familias', all.length) + ['borrador', 'enviado', 'bloqueado', 'devuelto', 'aprobado'].map(function (e) { return kv('  ' + e, por[e] || 0); }).join('') +
+      var mine = '<h2>En este dispositivo (sin conexión)</h2><div class="card">' + kv('Familias', all.length) + ['borrador', 'enviado', 'bloqueado', 'devuelto', 'aprobado'].map(function (e) { return kv('  ' + e, por[e] || 0); }).join('') +
         kv('Personas', personas) + kv('Hombres / Mujeres', sexo.M + ' / ' + sexo.F) + kv('Edad 0-17 · 18-59 · 60+', edad['0-17'] + ' · ' + edad['18-59'] + ' · ' + edad['60+']) + '</div>';
-      $('#app').innerHTML = '<h1>Estadísticas</h1>' + mine + '<div id="pub"></div>';
+      $('#app').innerHTML = '<h1>Cifras</h1><div class="grid2"><section>' + mine + '</section><section id="pub"></section></div>';
       var draw = function (s, cached) {
-        $('#pub').innerHTML = '<h2>PÚBLICAS (SOLO DATOS APROBADOS)</h2>' + (cached ? '<div class="note">Sin conexión: última versión guardada.</div>' : '') +
+        $('#pub').innerHTML = '<h2>Públicas (solo datos aprobados)</h2>' + (cached ? '<div class="note">Sin conexión: última versión guardada.</div>' : '') +
           '<div class="card">' + kv('Hogares aprobados', s.hogares) + kv('Personas', s.personas) + kv('Hombres', s.sexo.M) + kv('Mujeres', s.sexo.F) +
           Object.keys(s.edad).map(function (k) { return kv('Edad ' + k, s.edad[k]); }).join('') + '</div><p class="mini">Los grupos menores a 5 se ocultan para proteger la privacidad. Este cálculo lo hace el servidor para no exponer datos personales.</p>';
       };
@@ -464,13 +488,16 @@
     }).catch(function () { $('#app').innerHTML = '<h1>Auditoría</h1><p class="mini">Requiere conexión con el servidor.</p>'; });
   }
   function accountView() {
-    var isL = S.user.r === 'lider';
-    $('#app').innerHTML = '<h1>Cuenta</h1><div class="card"><div class="kv"><span>Usuario</span><b>' + esc(S.user.n) + '</b></div><div class="kv"><span>Rol</span><b>' + esc(S.user.r) + '</b></div><div class="kv"><span>Calle</span><b>' + esc(S.user.z) + '</b></div>' +
-      '<div class="kv"><span>Última sincronización</span><b>' + (S.lastSync ? esc(new Date(S.lastSync).toLocaleString()) : 'nunca') + '</b></div><div class="kv"><span>Pendientes de enviar</span><b>' + S.pending + '</b></div><div class="kv"><span>Versión de la app</span><b>' + esc(APP_VERSION) + '</b></div></div>' +
-      '<div class="bar"><button class="pri" data-act="sync">Sincronizar ahora</button><button class="bad" data-act="logout">Cerrar sesión</button></div><div class="err" id="ae"></div>' +
-      '<h2>CAMBIAR MI CLAVE</h2><form id="pf" class="card"><label>Clave actual<input id="p1" type="password" autocomplete="current-password"></label><label>Clave nueva (mínimo 8)<input id="p2" type="password" autocomplete="new-password"></label><button style="margin-top:12px;width:100%">Cambiar clave</button><div class="err" id="pe"></div></form>' +
-      (isL ? '<h2>USUARIOS</h2><div id="ulist" class="card"><p class="mini">Cargando…</p></div><form id="uf" class="card"><b>Nuevo usuario</b><div class="row"><label>Usuario<input id="u1" autocapitalize="none"></label><label>Nombre<input id="u2"></label></div><div class="row"><label>Rol<select id="u3"><option value="censista">Censista</option><option value="lider">Líder</option><option value="auditor">Auditor</option></select></label><label>Calle (censista)<input id="u4"></label></div><label>Clave inicial (mínimo 8)<input id="u5" type="password" autocomplete="new-password"></label><button class="pri" style="margin-top:12px;width:100%">Crear usuario</button><div class="err" id="ue"></div></form>' : '') +
-      '<p class="mini">Provisional v' + esc(APP_VERSION) + ' · prototipo con datos ficticios</p>';
+    var isL = S.user.r === 'lider', th = ls.get('theme') || 'dark', cp = ls.get('compact') === '1';
+    var seg = [['dark', 'Oscuro'], ['light', 'Claro'], ['auto', 'Automático']].map(function (x) { return '<button type="button" class="' + (th === x[0] ? 'act' : '') + '" data-act="theme" data-t="' + x[0] + '">' + x[1] + '</button>'; }).join('');
+    $('#app').innerHTML = '<h1>Ajustes</h1><div class="grid2"><section><h2>Apariencia</h2><div class="card"><label style="margin-top:0">Tema</label><div class="seg">' + seg + '</div>' +
+      '<div class="sw wideonly"><span>Menú lateral compacto<br><span class="mini" style="text-align:left;margin:0">Solo iconos, sin nombres (PC)</span></span><input type="checkbox" data-act="compact" aria-label="Menú compacto"' + (cp ? ' checked' : '') + '></div></div>' +
+      '<h2>Cuenta</h2><div class="card"><div class="kv"><span>Usuario</span><b>' + esc(S.user.n) + '</b></div><div class="kv"><span>Rol</span><b>' + esc(S.user.r) + '</b></div><div class="kv"><span>Calle</span><b>' + esc(S.user.z) + '</b></div>' +
+      '<div class="kv"><span>Última sincronización</span><b>' + (S.lastSync ? esc(new Date(S.lastSync).toLocaleString()) : 'nunca') + '</b></div><div class="kv"><span>Pendientes de enviar</span><b>' + S.pending + '</b></div><div class="kv"><span>Versión de la app</span><b>' + esc(APP_VERSION) + '</b></div>' +
+      '<div class="bar"><button class="pri" data-act="sync">Sincronizar ahora</button><button class="bad" data-act="logout">Cerrar sesión</button></div><div class="err" id="ae"></div></div></section>' +
+      '<section><h2>Cambiar mi clave</h2><form id="pf" class="card"><label style="margin-top:0">Clave actual<input id="p1" type="password" autocomplete="current-password"></label><label>Clave nueva (mínimo 8)<input id="p2" type="password" autocomplete="new-password"></label><button style="margin-top:12px;width:100%">Cambiar clave</button><div class="err" id="pe"></div></form>' +
+      (isL ? '<h2>Usuarios</h2><div id="ulist" class="card"><p class="mini">Cargando…</p></div><form id="uf" class="card"><b>Nuevo usuario</b><div class="row"><label>Usuario<input id="u1" autocapitalize="none"></label><label>Nombre<input id="u2"></label></div><div class="row"><label>Rol<select id="u3"><option value="censista">Censista</option><option value="lider">Líder</option><option value="auditor">Auditor</option></select></label><label>Calle (censista)<input id="u4"></label></div><label>Clave inicial (mínimo 8)<input id="u5" type="password" autocomplete="new-password"></label><button class="pri" style="margin-top:12px;width:100%">Crear usuario</button><div class="err" id="ue"></div></form>' : '') +
+      '</section></div><p class="mini">Provisional v' + esc(APP_VERSION) + ' · prototipo con datos ficticios</p>';
     $('#pf').onsubmit = function (e) {
       e.preventDefault(); var pe = $('#pe'); pe.textContent = '';
       api('/api/password', { method: 'POST', body: { current: $('#p1').value, next: $('#p2').value } }).then(function () { pe.style.color = 'var(--ok)'; pe.textContent = 'Clave cambiada ✓'; $('#p1').value = ''; $('#p2').value = ''; })
@@ -526,7 +553,7 @@
     if (t.id === 'chip') { if (!S.token) { render(); return; } sync(true); return; }
     if (t.dataset.tab) { flush().then(function () { S.tab = t.dataset.tab; S.cur = null; S.confl = null; render(); }); return; }
     var a = t.dataset.act, err = function (m) { var x = $('#fe') || $('#ae') || $('#ce') || $('#le'); if (x) x.textContent = m; };
-    if (a === 'new') { S.cur = newRec(); DB.put(S.cur).then(function () { pushView(); showDetail(); }); }
+    if (a === 'new') { S.tab = 'censo'; S.confl = null; tabs(); S.cur = newRec(); DB.put(S.cur).then(function () { pushView(); showDetail(); }); }
     else if (a === 'open') { flush().then(function () { return DB.get(t.dataset.id); }).then(function (r) { var had = !!S.cur; S.cur = r; if (!had) pushView(); showDetail(); }); }
     else if (a === 'back') { goBack(); }
     else if (a === 'filter') { S.filter = t.dataset.f; censoView(); }
@@ -552,6 +579,9 @@
         return api('/api/review', { method: 'POST', body: { id: S.cur.id, accion: accion, observacion: obs } }).then(function () { return pull(); }).then(function () { if (isWide()) { S.cur = null; showDetail(); } else closeAll(); });
       }).catch(function (e) { err(ERR[e.message] || (e.status ? 'No se pudo completar' : 'Necesitas conexión para revisar.')); });
     }
+    else if (a === 'theme') { ls.set('theme', t.dataset.t); applyPrefs(); accountView(); }
+    else if (a === 'compact') { ls.set('compact', t.checked ? '1' : '0'); applyPrefs(); }
+    else if (a === 'eye') { var pw = $('#lp'); if (pw) pw.type = pw.type === 'password' ? 'text' : 'password'; }
     else if (a === 'sync' || a === 'sync-now') { sync(true).then(function () { if (S.tab === 'cuenta') accountView(); }); }
     else if (a === 'uactive') { api('/api/users/active', { method: 'POST', body: { username: t.dataset.u, active: t.dataset.a === '1' } }).then(function () { if (S.reloadUsers) S.reloadUsers(); }).catch(function (x) { err(ERR[x.message] || 'No se pudo cambiar'); }); }
     else if (a === 'logout') {

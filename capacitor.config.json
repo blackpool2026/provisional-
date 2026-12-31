@@ -2,7 +2,7 @@
   "appId": "ve.comunidad.provisional",
   "appName": "Provisional",
   "webDir": "web",
-  "backgroundColor": "#0B0B10",
+  "backgroundColor": "#050908",
   "server": { "androidScheme": "https" },
   "android": { "allowMixedContent": false }
 }

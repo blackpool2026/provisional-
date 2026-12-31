@@ -306,7 +306,7 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
       if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, ...baseHeaders }); return res.end(); }
       if (p.startsWith('/api/')) {
         if (p === '/api/health') return send(res, 200, { ok: true });
-        if (p === '/api/version') return send(res, 200, { latest: process.env.LATEST_CLIENT || '0.3.0', min: process.env.MIN_CLIENT || '0.0.0', url: process.env.UPDATE_URL || '' });
+        if (p === '/api/version') return send(res, 200, { latest: process.env.LATEST_CLIENT || '0.4.0', min: process.env.MIN_CLIENT || '0.0.0', url: process.env.UPDATE_URL || '' });
         if (p === '/api/stats' && req.method === 'GET') return send(res, 200, stats());
         if (p === '/api/login' && req.method === 'POST') {
           const { username, password } = await readBody(req);
