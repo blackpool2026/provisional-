@@ -187,7 +187,7 @@ test('el líder crea y desactiva usuarios; un usuario desactivado pierde el acce
 test('renovar sesión, versión y cabeceras de seguridad', async () => {
   const t = await login('censista1');
   assert.ok((await call('/api/refresh', { token: t, method: 'POST' })).json.token);
-  assert.equal((await call('/api/version')).json.latest, '0.2.0');
+  assert.equal((await call('/api/version')).json.latest, '0.3.0');
   const h = (await call('/api/version')).headers;
   assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-frame-options'), 'DENY');
 });

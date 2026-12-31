@@ -227,9 +227,16 @@
     c.className = 'chip ' + cls; c.innerHTML = '<span class="dot"></span>' + esc(txt);
   }
   function banner(t) { var b = $('#banner'); b.textContent = t; b.hidden = false; b.onclick = function () { if (S.update && S.update.url) window.open(S.update.url, '_blank'); else location.reload(); }; }
+  var ICON = {
+    censo: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+    stats: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+    audit: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
+    cuenta: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>'
+  };
+  function ico(k) { return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">' + (ICON[k] || '') + '</svg>'; }
   function tabs() {
-    var t = [['censo', 'Censo'], ['stats', 'Estadísticas']]; if (S.user.r !== 'censista') t.push(['audit', 'Auditoría']); t.push(['cuenta', 'Cuenta']);
-    $('#tabs').innerHTML = t.map(function (x) { return '<button data-tab="' + x[0] + '" class="' + (S.tab === x[0] ? 'act' : '') + '">' + x[1] + '</button>'; }).join('');
+    var t = [['censo', 'Inicio'], ['stats', 'Cifras']]; if (S.user.r !== 'censista') t.push(['audit', 'Auditoría']); t.push(['cuenta', 'Cuenta']);
+    $('#tabs').innerHTML = t.map(function (x) { return '<button data-tab="' + x[0] + '" class="' + (S.tab === x[0] ? 'act' : '') + '">' + ico(x[0]) + '<span>' + x[1] + '</span></button>'; }).join('');
   }
   function render() {
     var logged = !!(S.token && S.user);
@@ -287,11 +294,21 @@
       : r === 'censista' ? [['', 'Todas'], ['pend', 'Pendientes'], ['dev', 'Devueltas'], ['choques', 'Choques']] : [['', 'Todas'], ['aprob', 'Aprobadas']];
     return '<div class="chips">' + c.map(function (x) { return '<button data-act="filter" data-f="' + x[0] + '" class="' + (S.filter === x[0] ? 'act' : '') + '">' + x[1] + '</button>'; }).join('') + '</div>';
   }
+  function greet() { var h = new Date().getHours(); return h < 12 ? 'Buenos días' : h < 19 ? 'Buenas tardes' : 'Buenas noches'; }
+  function kpisHTML() {
+    return DB.all().then(function (all) {
+      var c = { t: all.length, p: 0, r: 0, a: 0 };
+      all.forEach(function (r) { if (r.dirty || r.estado === 'borrador') c.p++; if (r.estado === 'enviado') c.r++; if (r.estado === 'aprobado') c.a++; });
+      var k = function (n, l, cl) { return '<div class="kpi ' + cl + '"><b>' + n + '</b><span>' + l + '</span></div>'; };
+      return '<div class="kpis">' + k(c.t, 'Familias', '') + k(c.p, 'Pendientes', 'amb') + k(c.r, 'Por revisar', '') + k(c.a, 'Aprobadas', 'ok') + '</div>';
+    });
+  }
   function listHTML() {
     var canNew = S.user.r !== 'auditor';
-    var head = '<h1>Censo</h1>' + (canNew ? '<button class="pri" data-act="new" style="width:100%">+ Nueva familia</button>' : '') +
-      '<div class="bar"><input id="q" type="search" placeholder="Buscar por nombre, cédula o calle  ( / )" value="' + esc(S.q) + '"></div>' + chipsFor();
-    return rowsHTML().then(function (rows) { return head + '<div id="rows">' + rows + '</div>'; });
+    var head = '<div class="hello"><div><small>' + greet() + '</small><h1>' + esc(S.user.n || '') + '</h1></div><span class="role">' + esc(S.user.r) + '</span></div>' +
+      '<div id="kpis"></div>' + (canNew ? '<button class="pri" data-act="new" style="width:100%">+ Nueva familia</button>' : '') +
+      '<div class="bar"><input id="q" type="search" placeholder="Buscar por nombre, cédula o calle" value="' + esc(S.q) + '"></div>' + chipsFor();
+    return Promise.all([rowsHTML(), kpisHTML()]).then(function (a) { return head.replace('<div id="kpis"></div>', '<div id="kpis">' + a[1] + '</div>') + '<div id="rows">' + a[0] + '</div>'; });
   }
   function rowsHTML() {
     if (S.filter === 'choques') return conflictsListHTML();
@@ -307,7 +324,7 @@
       if (!rows.length) return '<p class="mini">' + (all.length ? 'Sin resultados.' : 'Aún no hay familias. Toca "+ Nueva familia" para empezar; funciona sin internet.') + '</p>';
       return rows.map(function (r) {
         var j = r.data.jefe, name = (j.nombres + ' ' + j.apellidos).trim() || '(sin nombre)';
-        return '<button class="card item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="t">' + esc(name) + '</span><span class="badge ' + r.estado + '">' + r.estado + '</span>' +
+        return '<button class="card item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="av">' + esc((name.charAt(0) || '?').toUpperCase()) + '</span><span class="t">' + esc(name) + '</span><span class="badge ' + r.estado + '">' + r.estado + '</span>' +
           (r.conflict || r.hasConflict ? '<span class="badge devuelto">⚠ choque</span>' : '') + (r.dirty ? '<span class="badge enviado">pendiente</span>' : '') +
           '<div class="s">C.I. ' + esc(j.cedula || '—') + ' · ' + esc(r.data.zona || 'sin calle') + ' · ' + r.data.integrantes.length + ' integrantes</div></button>';
       }).join('') + (total > ROWS_MAX ? '<p class="mini">Mostrando ' + ROWS_MAX + ' de ' + total + '. Usa el buscador para afinar.</p>' : '');
@@ -323,7 +340,7 @@
     }).catch(function () { return '<p class="mini">Necesitas conexión para ver los choques.</p>'; });
   }
   function bindList() { var qi = $('#q'); if (qi) qi.oninput = function () { S.q = qi.value; refreshRows(); }; }
-  function refreshRows() { var el = $('#rows'); if (el) rowsHTML().then(function (h) { var e2 = $('#rows'); if (e2) e2.innerHTML = h; }); }
+  function refreshRows() { var kp = $('#kpis'); if (kp) kpisHTML().then(function (h) { var k2 = $('#kpis'); if (k2) k2.innerHTML = h; }); var el = $('#rows'); if (el) rowsHTML().then(function (h) { var e2 = $('#rows'); if (e2) e2.innerHTML = h; }); }
   function censoView() {
     if (S.confl) { $('#app').className = 'narrow'; return conflictView(); }
     $('#app').className = '';
