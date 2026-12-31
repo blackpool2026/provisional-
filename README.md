@@ -32,3 +32,6 @@ Render/Railway: `npm start`, variable **`SECRET`** obligatoria. Disco gratuito =
 ## No incluido aún
 Cifrado local con PIN, 2FA, PostgreSQL, Excel, respaldos, 4 niveles de aprobación, catálogo territorial. El APK/.exe **no se han compilado ni probado** (sin SDK en el entorno de desarrollo).
 No cargues datos reales hasta tener autorización y un custodio de datos.
+
+## Tipografía
+La app incluye la fuente **Inter** (SIL Open Font License 1.1, © The Inter Project Authors) en `web/fonts/`, para que se vea igual sin internet en PC y Android.

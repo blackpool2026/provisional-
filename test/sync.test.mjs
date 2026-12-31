@@ -187,9 +187,50 @@ test('el líder crea y desactiva usuarios; un usuario desactivado pierde el acce
 test('renovar sesión, versión y cabeceras de seguridad', async () => {
   const t = await login('censista1');
   assert.ok((await call('/api/refresh', { token: t, method: 'POST' })).json.token);
-  assert.equal((await call('/api/version')).json.latest, '0.4.0');
+  assert.equal((await call('/api/version')).json.latest, '0.5.0');
   const h = (await call('/api/version')).headers;
   assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-frame-options'), 'DENY');
+});
+
+// ---------- Bajas de familias ----------
+test('baja: el censista solicita, el líder confirma, se liberan los datos y se puede reactivar', async () => {
+  const c = await login('censista1'), l = await login('lider1'), it = mk();
+  await sync(c, [it]);
+  const B = (token, body) => call('/api/baja', { token, method: 'POST', body });
+  // el censista solo puede solicitar y con un motivo válido
+  assert.equal((await B(c, { id: it.id, accion: 'solicitar', motivo: 'inventado' })).status, 400);
+  assert.equal((await B(c, { id: it.id, accion: 'confirmar', motivo: 'emigro' })).status, 403);
+  assert.equal((await B(c, { id: it.id, accion: 'solicitar', motivo: 'emigro' })).json.baja, 'solicitada');
+  assert.equal((await B(c, { id: it.id, accion: 'reactivar' })).status, 403);
+  const sol = (await call('/api/household?id=' + it.id, { token: l })).json.item;
+  assert.equal(sol.baja.estado, 'solicitada'); assert.equal(sol.baja.por, 'censista1');
+  assert.equal((await B(l, { id: it.id, accion: 'confirmar' })).json.baja, 'baja');
+  // quedó fuera de las ediciones y de la aprobación
+  const r = await sync(c, [edit(it, { direccion: 'otra ' + it.id }, { base_version: 1 })]);
+  assert.equal(r.json.results[0].status, 'baja');
+  assert.equal((await call('/api/review', { token: l, method: 'POST', body: { id: it.id, accion: 'aprobar' } })).status, 409);
+  // la cédula quedó libre: otra familia puede usarla
+  const nueva = mk({ data: { jefe: { cedula: it.data.jefe.cedula, nombres: 'Otro', apellidos: 'Jefe' } } });
+  assert.equal((await sync(c, [nueva])).json.results[0].status, 'ok');
+  // reactivar ahora choca con esa cédula: queda bloqueada, nada se pierde
+  const re = await B(l, { id: it.id, accion: 'reactivar' });
+  assert.equal(re.json.estado, 'bloqueado');
+  assert.equal((await call('/api/household?id=' + it.id, { token: l })).json.item.baja, null);
+});
+
+test('baja: rechazar la solicitud y no contar familias dadas de baja en las cifras', async () => {
+  const c = await login('censista2'), l = await login('lider1'), a = await login('auditor1'), it = mk();
+  await sync(c, [it]);
+  const B = (token, body) => call('/api/baja', { token, method: 'POST', body });
+  await B(c, { id: it.id, accion: 'solicitar', motivo: 'otro', detalle: '' }).then((r) => assert.equal(r.status, 400));
+  await B(c, { id: it.id, accion: 'solicitar', motivo: 'mudanza' });
+  assert.equal((await B(l, { id: it.id, accion: 'rechazar' })).json.baja, '');
+  assert.equal((await call('/api/household?id=' + it.id, { token: l })).json.item.baja, null);
+  assert.equal((await B(a, { id: it.id, accion: 'confirmar', motivo: 'error' })).status, 403);
+  // baja directa del líder, sin solicitud previa
+  assert.equal((await B(l, { id: it.id, accion: 'confirmar', motivo: 'duplicado' })).json.baja, 'baja');
+  const row = server.db.prepare('SELECT baja FROM households WHERE id=?').get(it.id);
+  assert.equal(row.baja, 'baja');
 });
 
 test('sin token se rechaza y 5 intentos fallidos bloquean el acceso', async () => {

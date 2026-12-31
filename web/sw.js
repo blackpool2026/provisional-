@@ -1,6 +1,6 @@
 // Service worker: la app abre sin internet. Subir VERSION cuando cambie el código.
-const VERSION = 'provisional-v4';
-const SHELL = ['./', 'index.html', 'config.js', 'app.js', 'styles.css', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+const VERSION = 'provisional-v5';
+const SHELL = ['./', 'index.html', 'config.js', 'theme.js', 'app.js', 'styles.css', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'fonts/Inter-Regular.woff', 'fonts/Inter-Medium.woff', 'fonts/Inter-SemiBold.woff', 'fonts/Inter-Bold.woff', 'fonts/Inter-ExtraBold.woff'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)));

@@ -62,6 +62,7 @@
   var pendingRec = null, saveT = null, syncT = null, retryT = null, mq = window.matchMedia ? window.matchMedia('(min-width: 900px)') : { matches: false };
   var isWide = function () { return !!mq.matches; };
   var ERR = {
+    ya_esta_en_baja: 'Esta familia ya está en baja', motivo_invalido: 'Elige un motivo', detalle_requerido: 'Escribe el detalle del motivo', sin_solicitud: 'No hay una solicitud de baja', no_esta_en_baja: 'La familia no está en baja', familia_en_baja: 'La familia está dada de baja',
     credenciales_invalidas: 'Usuario o contraseña incorrectos', bloqueado_temporalmente: 'Demasiados intentos. Espera 15 minutos.', cedula_invalida: 'La cédula debe tener entre 6 y 9 dígitos',
     nombre_requerido: 'Falta el nombre del jefe de casa', sin_permiso: 'No tienes permiso para esto', solo_lectura: 'Tu rol es de solo lectura', observacion_requerida: 'Escribe una observación para devolver',
     motivo_requerido: 'Escribe el motivo de la excepción (mínimo 5 letras)', debe_resolverlo_el_lider: 'Este choque lo debe resolver un líder', ya_resuelto: 'Este choque ya fue resuelto',
@@ -95,14 +96,14 @@
   function setPath(o, p, v) { var ks = p.split('.'), last = ks.pop(), t = ks.reduce(function (a, k) { return a[k]; }, o); t[last] = v; }
   function newRec() {
     return { id: uuid(), data: { zona: S.user.r === 'censista' ? S.user.z : '', direccion: '', tipo: 'casa', servicios: { agua: 'si', luz: 'si', gas: 'no', aseo: 'si', internet: 'no' },
-      jefe: { cedula: '', nombres: '', apellidos: '', telefono: '', correo: '' }, programas: '', integrantes: [] },
+      jefe: { cedula: '', nombres: '', apellidos: '', sexo: '', fnac: '', telefono: '', correo: '' }, programas: '', integrantes: [] },
       estado: 'borrador', ready: false, version: 0, observacion: '', dirty: true, rev: 1, op: uuid(), dups: [], conflict: null, updated_at: new Date().toISOString(), created_by: S.user.u };
   }
   var readyOf = function (e) { return e === 'enviado' || e === 'aprobado' || e === 'bloqueado'; };
   function fromServer(it, old) {
     var r = old || {};
     r.id = it.id; r.data = it.data; r.estado = it.estado; r.observacion = it.observacion; r.version = it.version; r.ready = readyOf(it.estado); r.dups = it.dups || [];
-    r.dirty = false; r.rev = r.rev || 0; r.conflict = null; r.blocked = false; r.syncError = ''; r.hasConflict = !!it.has_conflict; r.updated_at = it.updated_at; r.created_by = it.created_by;
+    r.dirty = false; r.rev = r.rev || 0; r.conflict = null; r.blocked = false; r.syncError = ''; r.hasConflict = !!it.has_conflict; r.baja = it.baja || null; r.updated_at = it.updated_at; r.created_by = it.created_by;
     return r;
   }
   function touch(rec) {
@@ -177,25 +178,36 @@
         r.version = out.version; r.estado = out.estado || r.estado; r.dups = out.dups || []; r.syncError = '';
         if (sent[r.id] === r.rev) r.dirty = false;
       } else if (out.status === 'conflict') { r.conflict = { id: out.conflict_id }; }
-      else { r.blocked = true; r.syncError = out.status === 'locked' ? 'Este registro ya fue aprobado y no se puede cambiar.' : out.status === 'forbidden' ? 'No tienes permiso sobre este registro.' : 'Datos inválidos: ' + (ERR[out.error] || out.error || ''); }
+      else { r.blocked = true; r.syncError = out.status === 'baja' ? 'Esta familia está dada de baja. Pide al líder que la reactive para poder cambiarla.' : out.status === 'locked' ? 'Este registro ya fue aprobado y no se puede cambiar.' : out.status === 'forbidden' ? 'No tienes permiso sobre este registro.' : 'Datos inválidos: ' + (ERR[out.error] || out.error || ''); }
       return DB.put(r);
     });
   }
   // Descarga por páginas con cursor: nunca se salta un cambio, aunque haya miles
   function pull() {
-    var key = 'since_' + S.user.u;
+    var key = 'since_' + S.user.u, skipKey = 'skip_' + S.user.u, skipped = [];
+    try { skipped = JSON.parse(ls.get(skipKey) || '[]'); } catch (e) { skipped = []; }
+    function retrySkipped() {
+      var ids = skipped.slice(0, 50), left = [];
+      return ids.reduce(function (c, id) {
+        return c.then(function () { return getRec(id); }).then(function (l) {
+          if (!l) return;
+          if (l.dirty || l.conflict) { left.push(id); return; }
+          return api('/api/household?id=' + encodeURIComponent(id)).then(function (j) { if (j.item.version >= l.version) return DB.put(fromServer(j.item, l)); }).catch(function () { left.push(id); });
+        });
+      }, Promise.resolve()).then(function () { skipped = left.concat(skipped.slice(50)); ls.set(skipKey, JSON.stringify(skipped)); });
+    }
     function page() {
       return api('/api/households?limit=200&after=' + encodeURIComponent(ls.get(key) || '')).then(function (j) {
         return j.items.reduce(function (c, it) {
           return c.then(function () { return getRec(it.id); }).then(function (l) {
             if (!l) return DB.put(fromServer(it));
-            if (l.dirty || l.conflict) return; // lo local pendiente no se pisa; el servidor decide si hay choque al enviarlo
+            if (l.dirty || l.conflict) { if (skipped.indexOf(it.id) < 0) skipped.push(it.id); return; } // lo local pendiente no se pisa; el servidor decide si hay choque al enviarlo
             if (it.version >= l.version) return DB.put(fromServer(it, l));
           });
-        }, Promise.resolve()).then(function () { if (j.cursor) ls.set(key, j.cursor); if (j.has_more) return page(); });
+        }, Promise.resolve()).then(function () { if (j.cursor) ls.set(key, j.cursor); ls.set(skipKey, JSON.stringify(skipped)); if (j.has_more) return page(); });
       });
     }
-    return page();
+    return retrySkipped().then(page);
   }
   // Si un choque ya lo resolvió otra persona, se adopta la versión del servidor
   function clearResolvedConflicts() {
@@ -305,15 +317,16 @@
   // ----- Censo: lista y detalle -----
   function chipsFor() {
     var r = S.user.r;
-    var c = r === 'lider' ? [['', 'Todas'], ['revisar', 'Por revisar'], ['bloq', 'Bloqueadas'], ['choques', 'Choques']]
-      : r === 'censista' ? [['', 'Todas'], ['pend', 'Pendientes'], ['dev', 'Devueltas'], ['choques', 'Choques']] : [['', 'Todas'], ['aprob', 'Aprobadas']];
+    var c = r === 'lider' ? [['', 'Todas'], ['revisar', 'Por revisar'], ['bloq', 'Bloqueadas'], ['choques', 'Choques'], ['bajas', 'Bajas']]
+      : r === 'censista' ? [['', 'Todas'], ['pend', 'Pendientes'], ['dev', 'Devueltas'], ['choques', 'Choques'], ['bajas', 'Bajas']] : [['', 'Todas'], ['aprob', 'Aprobadas'], ['bajas', 'Bajas']];
     return '<div class="chips">' + c.map(function (x) { return '<button data-act="filter" data-f="' + x[0] + '" class="' + (S.filter === x[0] ? 'act' : '') + '">' + x[1] + '</button>'; }).join('') + '</div>';
   }
+  function inBaja(r) { return !!(r.baja && r.baja.estado === 'baja'); }
   function greet() { var h = new Date().getHours(); return h < 12 ? 'Buenos días' : h < 19 ? 'Buenas tardes' : 'Buenas noches'; }
   function kpisHTML() {
     return DB.all().then(function (all) {
       var c = { t: all.length, p: 0, r: 0, a: 0 };
-      all.forEach(function (r) { if (r.dirty || r.estado === 'borrador') c.p++; if (r.estado === 'enviado') c.r++; if (r.estado === 'aprobado') c.a++; });
+      all.forEach(function (r) { if (inBaja(r)) { c.t--; return; } if (r.dirty || r.estado === 'borrador') c.p++; if (r.estado === 'enviado' || (S.user.r === 'lider' && r.baja && r.baja.estado === 'solicitada')) c.r++; if (r.estado === 'aprobado') c.a++; });
       var k = function (n, l, cl, ic) { return '<div class="kpi ' + cl + '"><div class="ki">' + ico(ic) + '</div><div><b>' + n + '</b><span class="l">' + l + '</span></div></div>'; };
       return '<div class="kpis">' + k(c.t, 'Familias', 'k1', 'users') + k(c.p, 'Pendientes', 'k2', 'clock') + k(c.r, 'Por revisar', 'k3', 'eye') + k(c.a, 'Aprobadas', 'k4', 'check') + '</div>';
     });
@@ -342,13 +355,15 @@
       var rows = all.filter(function (r) {
         var j = r.data.jefe, t = (j.nombres + ' ' + j.apellidos + ' ' + j.cedula + ' ' + r.data.zona + ' ' + r.data.direccion).toLowerCase();
         if (q && t.indexOf(q) < 0) return false;
-        return f === '' || (f === 'revisar' && r.estado === 'enviado') || (f === 'bloq' && r.estado === 'bloqueado') || (f === 'pend' && (r.dirty || r.estado === 'borrador')) || (f === 'dev' && r.estado === 'devuelto') || (f === 'aprob' && r.estado === 'aprobado');
+        if (f === 'bajas') return !!r.baja;
+        if (inBaja(r)) return false;
+        return f === '' || (f === 'revisar' && (r.estado === 'enviado' || (r.baja && r.baja.estado === 'solicitada'))) || (f === 'bloq' && r.estado === 'bloqueado') || (f === 'pend' && (r.dirty || r.estado === 'borrador')) || (f === 'dev' && r.estado === 'devuelto') || (f === 'aprob' && r.estado === 'aprobado');
       });
       var total = rows.length; rows = rows.slice(0, ROWS_MAX);
-      if (!rows.length) return '<p class="mini">' + (all.length ? 'Sin resultados.' : 'Aún no hay familias. Toca "+ Nueva familia" para empezar; funciona sin internet.') + '</p>';
+      if (!rows.length) return '<p class="mini">' + (f === 'bajas' ? 'No hay familias dadas de baja.' : all.length ? 'Sin resultados.' : 'Aún no hay familias. Toca "+ Nueva familia" para empezar; funciona sin internet.') + '</p>';
       return rows.map(function (r) {
         var j = r.data.jefe, name = (j.nombres + ' ' + j.apellidos).trim() || '(sin nombre)';
-        return '<button class="item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="av">' + (/[A-Za-z0-9\u00C0-\u017F]/.test(name.charAt(0)) ? esc(name.charAt(0).toUpperCase()) : ico('home')) + '</span><span class="t">' + esc(name) + '</span><span class="badge ' + r.estado + '">' + r.estado + '</span>' +
+        return '<button class="item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="av">' + (/[A-Za-z0-9\u00C0-\u017F]/.test(name.charAt(0)) ? esc(name.charAt(0).toUpperCase()) : ico('home')) + '</span><span class="t">' + esc(name) + '</span>' + (inBaja(r) ? '<span class="badge baja">baja</span>' : '<span class="badge ' + r.estado + '">' + r.estado + '</span>') + (r.baja && r.baja.estado === 'solicitada' ? '<span class="badge pend">baja solicitada</span>' : '') +
           (r.conflict || r.hasConflict ? '<span class="badge devuelto">⚠ choque</span>' : '') + (r.dirty ? '<span class="badge pend">pendiente</span>' : '') +
           '<div class="s">C.I. ' + esc(j.cedula || '—') + ' · ' + esc(r.data.zona || 'sin calle') + ' · ' + r.data.integrantes.length + ' integrantes</div></button>';
       }).join('') + (total > ROWS_MAX ? '<p class="mini">Mostrando ' + ROWS_MAX + ' de ' + total + '. Usa el buscador para afinar.</p>' : '');
@@ -400,16 +415,17 @@
       (held ? '<br>Corrige el dato, o pide a un líder que autorice una excepción.' : '') + '</div>';
   }
   function formHTML() {
-    var r = S.cur, d = r.data, role = S.user.r, editable = role !== 'auditor' && !(role === 'censista' && r.estado === 'aprobado');
-    var h = '<button class="ghost hide-wide" data-act="back">← Volver</button><h1>' + (r.version ? 'Familia' : 'Nueva familia') + ' <span class="badge ' + r.estado + '">' + r.estado + '</span></h1>';
+    var r = S.cur, d = r.data, role = S.user.r, editable = role !== 'auditor' && !inBaja(r) && !(role === 'censista' && r.estado === 'aprobado');
+    var h = '<button class="ghost hide-wide" data-act="back">← Volver</button><h1>' + (r.version ? 'Familia' : 'Nueva familia') + ' ' + (inBaja(r) ? '<span class="badge baja">baja</span>' : '<span class="badge ' + r.estado + '">' + r.estado + '</span>') + '</h1>';
     if (r.estado === 'devuelto' && r.observacion) h += '<div class="note">Devuelto por el líder: ' + esc(r.observacion) + '</div>';
     if (r.syncError) h += '<div class="note bad">' + esc(r.syncError) + '</div>';
+    h += bajaNoteHTML(r);
     h += dupsHTML(r);
     if (r.conflict || r.hasConflict) h += '<div class="card"><b>⚠ Choque de versiones</b><p class="mini" style="text-align:left">Esta familia se modificó en dos lugares. Ninguna versión se pierde: tú eliges cuál queda.</p>' + (r.conflict ? '<button class="pri" data-act="conflict" data-id="' + r.conflict.id + '" style="width:100%">Ver las dos versiones y elegir</button>' : '') + '</div>';
     h += '<fieldset ' + (editable ? '' : 'disabled') + '><h2>VIVIENDA</h2><div class="card">' +
       F('Calle / sector', 'zona', { dis: role !== 'lider' }) + F('Dirección o referencia', 'direccion') + F('Tipo de vivienda', 'tipo', { sel: OPT.tipo }) +
       '<div class="row3">' + ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return F(k[0].toUpperCase() + k.slice(1), 'servicios.' + k, { sel: OPT.srv }); }).join('') + '</div></div>' +
-      '<h2>JEFE DE CASA</h2><div class="card">' + F('Cédula', 'jefe.cedula', { im: 'numeric' }) + '<div class="row">' + F('Nombres', 'jefe.nombres') + F('Apellidos', 'jefe.apellidos') + '</div><div class="row">' + F('Teléfono', 'jefe.telefono', { type: 'tel' }) + F('Correo (opcional)', 'jefe.correo', { type: 'email' }) + '</div>' + F('Programas sociales (opcional)', 'programas') + '</div>' +
+      '<h2>JEFE DE CASA</h2><div class="card">' + F('Cédula', 'jefe.cedula', { im: 'numeric' }) + '<div class="row">' + F('Nombres', 'jefe.nombres') + F('Apellidos', 'jefe.apellidos') + '</div><div class="row">' + F('Sexo', 'jefe.sexo', { sel: OPT.sexo }) + F('Fecha de nacimiento', 'jefe.fnac', { type: 'date' }) + '</div><div class="row">' + F('Teléfono', 'jefe.telefono', { type: 'tel' }) + F('Correo (opcional)', 'jefe.correo', { type: 'email' }) + '</div>' + F('Programas sociales (opcional)', 'programas') + '</div>' +
       '<h2>INTEGRANTES (' + d.integrantes.length + ')</h2>';
     d.integrantes.forEach(function (p, i) {
       var b = 'integrantes.' + i + '.';
@@ -423,7 +439,26 @@
       if (r.estado === 'enviado') h += '<h2>REVISIÓN</h2><div class="card"><label>Observación (obligatoria para devolver)<textarea id="obs" rows="2"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="approve">Aprobar</button></div></div>';
       if (r.estado === 'bloqueado') h += '<h2>EXCEPCIÓN</h2><div class="card"><label>Motivo para autorizar el dato repetido (queda en la bitácora)<textarea id="obs" rows="2" placeholder="Ej.: dos familias viven en la misma casa"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="exception">Autorizar excepción</button></div></div>';
     }
-    return h;
+    return h + bajaHTML(r, role);
+  }
+
+  // ----- Bajas de familias -----
+  var MOTIVOS = [['emigro', 'Emigró del país'], ['mudanza', 'Se mudó de la comunidad'], ['fallecimiento', 'Falleció toda la familia'], ['duplicado', 'Registro duplicado'], ['error', 'Error de registro'], ['otro', 'Otro motivo']];
+  function bajaNoteHTML(r) {
+    var b = r.baja; if (!b) return '';
+    if (b.estado === 'baja') return '<div class="note bad"><b>Familia dada de baja.</b> ' + esc(b.motivo) + (b.ts ? ' · ' + esc(new Date(b.ts).toLocaleDateString()) : '') + '. Los datos se conservan; el líder puede reactivarla.</div>';
+    return '<div class="note"><b>Baja solicitada</b> por ' + esc(b.por) + ': ' + esc(b.motivo) + '</div>';
+  }
+  function bajaHTML(r, role) {
+    if (!r.version || role === 'auditor') return '';
+    var b = r.baja;
+    if (b && b.estado === 'baja') return role === 'lider' ? '<h2>Baja</h2><button class="pri" data-act="baja-do" data-a="reactivar" style="width:100%">Reactivar familia</button><div class="err" id="be"></div>' : '';
+    if (b && b.estado === 'solicitada') return '<h2>Baja solicitada</h2><div class="card"><p style="margin-top:0">' + esc(b.por) + ' pide sacar a esta familia. Motivo: ' + esc(b.motivo) + '</p>' +
+      (role === 'lider' ? '<div class="bar"><button data-act="baja-do" data-a="rechazar">Rechazar</button><button class="bad" data-act="baja-do" data-a="confirmar">Confirmar baja</button></div>' : '<p class="mini" style="text-align:left">Esperando que el líder la confirme.</p>') + '<div class="err" id="be"></div></div>';
+    return '<h2>Baja de la familia</h2><div class="card"><p class="mini" style="text-align:left;margin-top:0">Si la familia se fue o el registro ya no corresponde, sale de las listas y de las cifras. Los datos se conservan y se pueden reactivar.</p>' +
+      '<label>Motivo<select id="bm">' + MOTIVOS.map(function (m) { return '<option value="' + m[0] + '">' + m[1] + '</option>'; }).join('') + '</select></label>' +
+      '<label>Detalle (obligatorio si es "Otro motivo")<input id="bd" maxlength="300"></label>' +
+      '<button class="bad" data-act="baja-do" data-a="' + (role === 'lider' ? 'confirmar' : 'solicitar') + '" style="margin-top:12px;width:100%">' + (role === 'lider' ? 'Dar de baja' : 'Solicitar baja al líder') + '</button><div class="err" id="be"></div></div>';
   }
 
   // ----- Choques: las dos versiones lado a lado -----
@@ -461,15 +496,17 @@
     DB.all().then(function (all) {
       var por = {}, personas = 0, sexo = { M: 0, F: 0 }, y = new Date().getFullYear(), edad = { '0-17': 0, '18-59': 0, '60+': 0 };
       all.forEach(function (r) {
+        if (inBaja(r)) { por.baja = (por.baja || 0) + 1; return; }
         por[r.estado] = (por[r.estado] || 0) + 1;
-        r.data.integrantes.forEach(function (p) {
+        var jc = String(r.data.jefe.cedula || '').replace(/\D/g, '');
+        [r.data.jefe].concat(r.data.integrantes.filter(function (x) { return x.parentesco !== 'jefe' && !(jc && String(x.cedula || '').replace(/\D/g, '') === jc); })).forEach(function (p) {
           personas++; if (p.sexo === 'M' || p.sexo === 'F') sexo[p.sexo]++;
           var a = p.fnac ? y - Number(String(p.fnac).slice(0, 4)) : NaN;
           if (a >= 0 && a < 18) edad['0-17']++; else if (a >= 18 && a < 60) edad['18-59']++; else if (a >= 60) edad['60+']++;
         });
       });
       var kv = function (k, v) { return '<div class="kv"><span>' + k + '</span><b>' + v + '</b></div>'; };
-      var mine = '<h2>En este dispositivo (sin conexión)</h2><div class="card">' + kv('Familias', all.length) + ['borrador', 'enviado', 'bloqueado', 'devuelto', 'aprobado'].map(function (e) { return kv('  ' + e, por[e] || 0); }).join('') +
+      var mine = '<h2>En este dispositivo (sin conexión)</h2><div class="card">' + kv('Familias activas', all.length - (por.baja || 0)) + ['borrador', 'enviado', 'bloqueado', 'devuelto', 'aprobado', 'baja'].map(function (e) { return kv('  ' + e, por[e] || 0); }).join('') +
         kv('Personas', personas) + kv('Hombres / Mujeres', sexo.M + ' / ' + sexo.F) + kv('Edad 0-17 · 18-59 · 60+', edad['0-17'] + ' · ' + edad['18-59'] + ' · ' + edad['60+']) + '</div>';
       $('#app').innerHTML = '<h1>Cifras</h1><div class="grid2"><section>' + mine + '</section><section id="pub"></section></div>';
       var draw = function (s, cached) {
@@ -578,6 +615,17 @@
         if (S.cur.dirty) return err('Primero hay que sincronizar los cambios (revisa la conexión).');
         return api('/api/review', { method: 'POST', body: { id: S.cur.id, accion: accion, observacion: obs } }).then(function () { return pull(); }).then(function () { if (isWide()) { S.cur = null; showDetail(); } else closeAll(); });
       }).catch(function (e) { err(ERR[e.message] || (e.status ? 'No se pudo completar' : 'Necesitas conexión para revisar.')); });
+    }
+    else if (a === 'baja-do') {
+      var accB = t.dataset.a, beEl = $('#be'), setB = function (m) { if (beEl) beEl.textContent = m; };
+      var bodyB = { id: S.cur.id, accion: accB, motivo: ($('#bm') || {}).value, detalle: ($('#bd') || {}).value };
+      if (accB === 'confirmar' && !confirm('¿Dar de baja a esta familia? Saldrá de las listas y de las cifras (se puede reactivar).')) return;
+      flush().then(function () { return S.cur.dirty ? sync(true) : null; }).then(function () {
+        if (S.cur.dirty) return setB('Primero hay que sincronizar los cambios (revisa la conexión).');
+        return api('/api/baja', { method: 'POST', body: bodyB }).then(function () { return pull(); }).then(function () {
+          if (accB === 'confirmar') { if (isWide()) { S.cur = null; showDetail(); } else closeAll(); } else showDetail();
+        });
+      }).catch(function (e) { setB(ERR[e.message] || (e.status ? 'No se pudo completar' : 'Necesitas conexión para esto.')); });
     }
     else if (a === 'theme') { ls.set('theme', t.dataset.t); applyPrefs(); accountView(); }
     else if (a === 'compact') { ls.set('compact', t.checked ? '1' : '0'); applyPrefs(); }

@@ -55,6 +55,8 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
   addCol('households', 'ready', 'INTEGER DEFAULT 0'); addCol('households', 'last_op', "TEXT DEFAULT ''"); addCol('households', 'last_device', "TEXT DEFAULT ''");
   addCol('households', 'dups', "TEXT DEFAULT ''"); addCol('households', 'has_conflict', 'INTEGER DEFAULT 0'); addCol('households', 'updated_role', "TEXT DEFAULT ''");
   addCol('users', 'active', 'INTEGER DEFAULT 1');
+  addCol('households', 'baja', "TEXT DEFAULT ''"); addCol('households', 'baja_motivo', "TEXT DEFAULT ''"); addCol('households', 'baja_por', "TEXT DEFAULT ''");
+  addCol('households', 'baja_ts', "TEXT DEFAULT ''"); addCol('households', 'baja_prev', "TEXT DEFAULT ''");
 
   // Usuarios de demostración (DATOS FICTICIOS). Cambiar o borrar antes de usar datos reales.
   if (!db.prepare('SELECT 1 FROM users LIMIT 1').get()) {
@@ -173,7 +175,7 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
   const refreshConflictFlag = (hid) =>
     db.prepare('UPDATE households SET has_conflict=? WHERE id=?').run(db.prepare("SELECT 1 FROM conflicts WHERE household_id=? AND status='open' LIMIT 1").get(hid) ? 1 : 0, hid);
   const item = (r) => ({ id: r.id, data: JSON.parse(r.data), version: r.version, estado: r.estado, observacion: r.observacion, ready: !!r.ready, dups: r.dups ? JSON.parse(r.dups) : [],
-    has_conflict: !!r.has_conflict, created_by: r.created_by, updated_by: r.updated_by, updated_at: r.updated_at });
+    has_conflict: !!r.has_conflict, baja: r.baja ? { estado: r.baja, motivo: r.baja_motivo, por: r.baja_por, ts: r.baja_ts } : null, created_by: r.created_by, updated_by: r.updated_by, updated_at: r.updated_at });
 
   // ---- Sincronización: guarda lo que llega, sin duplicar y sin pisar en silencio
   function syncItems(user, items) {
@@ -199,6 +201,7 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
       }
       if ((op && row.last_op === op) || row.hash === hash) { results.push({ id: it.id, status: 'duplicate', version: row.version, estado: row.estado, dups: row.dups ? JSON.parse(row.dups) : [] }); continue; }
       if (user.r === 'censista' && row.created_by !== user.u) { results.push({ id: it.id, status: 'forbidden' }); continue; }
+      if (row.baja === 'baja') { results.push({ id: it.id, status: 'baja', estado: row.estado }); continue; }
       if (user.r === 'censista' && row.estado === 'aprobado') { results.push({ id: it.id, status: 'locked', estado: row.estado }); continue; }
       // ¿La edición parte de la última versión? Si no, es un choque. Excepción: reenvío del mismo usuario desde el mismo aparato.
       const continuity = Number(it.base_version) === row.version || (device && row.last_device === device && row.updated_by === user.u);
@@ -227,6 +230,7 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
   function review(user, { id, accion, observacion }) {
     const row = db.prepare('SELECT * FROM households WHERE id=?').get(id);
     if (!row) return { code: 404, body: { error: 'no_existe' } };
+    if (row.baja === 'baja') return { code: 409, body: { error: 'familia_en_baja' } };
     const obs = String(observacion || '').trim().slice(0, 500);
     const t = now(), v = row.version + 1;
     if (accion === 'aprobar') {
@@ -282,13 +286,66 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
     return { code: 200, body: { ok: true, item: item(db.prepare('SELECT * FROM households WHERE id=?').get(row.id)) } };
   }
 
+  // ---- Bajas: el censista solicita, el líder confirma. Los datos se conservan y se pueden reactivar.
+  const MOTIVOS = ['emigro', 'mudanza', 'fallecimiento', 'duplicado', 'error', 'otro'];
+  function baja(user, { id, accion, motivo, detalle }) {
+    const row = db.prepare('SELECT * FROM households WHERE id=?').get(id);
+    if (!row || (user.r === 'censista' && row.created_by !== user.u)) return { code: 404, body: { error: 'no_existe' } };
+    const t = now(), det = String(detalle || '').trim().slice(0, 300);
+    const lider = user.r === 'lider';
+    if (accion === 'solicitar' || (accion === 'confirmar' && lider && row.baja !== 'solicitada')) {
+      if (row.baja === 'baja') return { code: 409, body: { error: 'ya_esta_en_baja' } };
+      if (!MOTIVOS.includes(motivo)) return { code: 400, body: { error: 'motivo_invalido' } };
+      if (motivo === 'otro' && !det) return { code: 400, body: { error: 'detalle_requerido' } };
+      const texto = motivo + (det ? ': ' + det : '');
+      if (accion === 'solicitar' && !lider) {
+        db.prepare("UPDATE households SET baja='solicitada',baja_motivo=?,baja_por=?,baja_ts=?,updated_at=? WHERE id=?").run(texto, user.u, t, t, id);
+        audit(user.u, 'baja_solicitada', id, texto.slice(0, 100));
+        return { code: 200, body: { ok: true, baja: 'solicitada' } };
+      }
+      return confirmarBaja(user, row, texto, t);
+    }
+    if (!lider) { audit(user.u, 'escritura_denegada', 'baja'); return { code: 403, body: { error: 'sin_permiso' } }; }
+    if (accion === 'confirmar') return confirmarBaja(user, row, row.baja_motivo, t, true);
+    if (accion === 'rechazar') {
+      if (row.baja !== 'solicitada') return { code: 409, body: { error: 'sin_solicitud' } };
+      db.prepare("UPDATE households SET baja='',baja_motivo='',baja_por='',baja_ts='',updated_at=? WHERE id=?").run(t, id);
+      audit(user.u, 'baja_rechazada', id, ''); return { code: 200, body: { ok: true, baja: '' } };
+    }
+    if (accion === 'reactivar') {
+      if (row.baja !== 'baja') return { code: 409, body: { error: 'no_esta_en_baja' } };
+      const data = JSON.parse(row.data), v = row.version + 1;
+      let estado = row.baja_prev || row.estado, dups = '';
+      if (row.ready) {
+        const ev = evaluate(user, id, data, true);
+        if (ev.error) return { code: 409, body: { error: ev.error } };
+        estado = ev.estado === 'bloqueado' ? 'bloqueado' : (estado === 'bloqueado' ? 'enviado' : estado);
+        dups = ev.dups.length ? JSON.stringify(ev.dups) : '';
+        reserve(id, ev);
+      }
+      db.prepare("UPDATE households SET baja='',baja_motivo='',baja_por='',baja_ts='',baja_prev='',estado=?,dups=?,version=?,updated_by=?,updated_at=?,updated_role=?,last_op='',last_device='' WHERE id=?").run(estado, dups, v, user.u, t, user.r, id);
+      pushVersion(id, v, row.data, estado, user, '', 'reactivar'); audit(user.u, 'reactivar', id, estado);
+      return { code: 200, body: { ok: true, baja: '', estado } };
+    }
+    return { code: 400, body: { error: 'accion_invalida' } };
+  }
+  function confirmarBaja(user, row, texto, t, fromRequest) {
+    const v = row.version + 1;
+    db.prepare('DELETE FROM uniq WHERE household_id=?').run(row.id); // libera cédulas, teléfono y dirección
+    db.prepare("UPDATE households SET baja='baja',baja_motivo=?,baja_por=?,baja_ts=?,baja_prev=?,version=?,updated_by=?,updated_at=?,updated_role=?,last_op='',last_device='' WHERE id=?")
+      .run(texto, fromRequest ? row.baja_por : user.u, t, row.estado, v, user.u, t, user.r, row.id);
+    pushVersion(row.id, v, row.data, row.estado, user, '', 'baja'); audit(user.u, 'baja_confirmada', row.id, String(texto).slice(0, 100));
+    return { code: 200, body: { ok: true, baja: 'baja' } };
+  }
+
   function stats() {
-    const rows = db.prepare("SELECT data FROM households WHERE estado='aprobado'").all();
+    const rows = db.prepare("SELECT data FROM households WHERE estado='aprobado' AND (baja IS NULL OR baja<>'baja')").all();
     let personas = 0; const sexo = { M: 0, F: 0 }, edad = { '0-17': 0, '18-59': 0, '60+': 0 };
     const y = new Date().getFullYear();
     for (const r of rows) {
-      const d = JSON.parse(r.data);
-      for (const p of d.integrantes || []) {
+      const d = JSON.parse(r.data), jc = digits((d.jefe || {}).cedula);
+      // el jefe cuenta una sola vez, aunque también aparezca en su lista de integrantes
+      for (const p of [d.jefe || {}, ...(d.integrantes || []).filter((x) => x.parentesco !== 'jefe' && !(jc && digits(x.cedula) === jc))]) {
         personas++;
         if (p.sexo === 'M' || p.sexo === 'F') sexo[p.sexo]++;
         const a = p.fnac ? y - Number(String(p.fnac).slice(0, 4)) : NaN;
@@ -306,7 +363,7 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
       if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, ...baseHeaders }); return res.end(); }
       if (p.startsWith('/api/')) {
         if (p === '/api/health') return send(res, 200, { ok: true });
-        if (p === '/api/version') return send(res, 200, { latest: process.env.LATEST_CLIENT || '0.4.0', min: process.env.MIN_CLIENT || '0.0.0', url: process.env.UPDATE_URL || '' });
+        if (p === '/api/version') return send(res, 200, { latest: process.env.LATEST_CLIENT || '0.5.0', min: process.env.MIN_CLIENT || '0.0.0', url: process.env.UPDATE_URL || '' });
         if (p === '/api/stats' && req.method === 'GET') return send(res, 200, stats());
         if (p === '/api/login' && req.method === 'POST') {
           const { username, password } = await readBody(req);
@@ -381,6 +438,10 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
           const r = db.prepare('SELECT * FROM households WHERE id=?').get(url.searchParams.get('id') || '');
           if (!r || (user.r === 'censista' && r.created_by !== user.u)) return send(res, 404, { error: 'no_existe' });
           return send(res, 200, { item: item(r) });
+        }
+        if (p === '/api/baja' && req.method === 'POST') {
+          if (user.r === 'auditor') { audit(user.u, 'escritura_denegada', 'baja'); return send(res, 403, { error: 'solo_lectura' }); }
+          const r = baja(user, await readBody(req)); return send(res, r.code, r.body);
         }
         if (p === '/api/review' && req.method === 'POST') {
           if (!APPROVAL_CHAIN.includes(user.r)) { audit(user.u, 'escritura_denegada', 'review'); return send(res, 403, { error: 'sin_permiso' }); }
