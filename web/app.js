@@ -50,7 +50,7 @@
     document.body.classList.toggle('compact', ls.get('compact') === '1');
   }
   applyPrefs();
-  var cfg = window.PROVISIONAL_CONFIG || {}, APP_VERSION = cfg.appVersion || '0.4.0', LIMIT72 = 72 * 3600e3, ROWS_MAX = 200;
+  var cfg = window.PROVISIONAL_CONFIG || {}, APP_VERSION = cfg.appVersion || '0.6.0', LIMIT72 = 72 * 3600e3, ROWS_MAX = 200;
   var S = {
     base: ls.get('api_base') != null ? ls.get('api_base') : (cfg.apiBase || ''),
     token: ls.get('token'), user: null, tab: 'censo', cur: null, confl: null, q: '', filter: '', online: navigator.onLine !== false,
@@ -386,13 +386,14 @@
     if (isWide()) {
       listHTML().then(function (h) {
         $('#app').innerHTML = h.top + '<div class="split"><section class="panel pane-list" id="listpane">' + h.body + '</section><section class="pane-detail" id="detail">' + (S.cur ? formHTML() : emptyDetail()) + '</section></div>';
-        bindList();
+        bindList(); afterForm();
       });
-    } else if (S.cur) { $('#app').innerHTML = formHTML(); }
+    } else if (S.cur) { $('#app').innerHTML = formHTML(); afterForm(); }
     else listHTML().then(function (h) { $('#app').innerHTML = h.top + '<section id="listpane">' + h.body + '</section>'; bindList(); });
   }
+  function afterForm() { if (S.cur && S.step === 3) fillDups(); }
   function showDetail() {
-    if (isWide() && $('#detail')) { $('#detail').innerHTML = S.cur ? formHTML() : emptyDetail(); refreshRows(); }
+    if (isWide() && $('#detail')) { $('#detail').innerHTML = S.cur ? formHTML() : emptyDetail(); refreshRows(); afterForm(); }
     else censoView();
   }
   var OPT = {
@@ -414,32 +415,99 @@
       r.dups.map(function (d) { return esc(KIND[d.kind] || d.kind) + ' ' + esc(d.value) + (d.where ? ' → ' + esc(d.where) : ''); }).join('<br>') +
       (held ? '<br>Corrige el dato, o pide a un líder que autorice una excepción.' : '') + '</div>';
   }
+  // ----- Formulario por pasos: Vivienda, Jefe, Integrantes y Resumen -----
+  var STEPS = ['Vivienda', 'Jefe', 'Integrantes', 'Resumen'];
+  function age(f) { if (!f) return ''; var b = new Date(f), n = new Date(); if (isNaN(b)) return ''; var a = n.getFullYear() - b.getFullYear(); if (n < new Date(n.getFullYear(), b.getMonth(), b.getDate())) a--; return a >= 0 && a < 130 ? a : ''; }
+  function problems(r) {
+    var d = r.data, out = [], ced = digits(d.jefe.cedula);
+    var add = function (step, lvl, msg) { out.push({ step: step, lvl: lvl, msg: msg }); };
+    if (!d.direccion.trim()) add(0, 'err', 'Falta la dirección o referencia');
+    if (!d.zona.trim()) add(0, 'warn', 'Falta la calle o sector');
+    if (ced.length < 6 || ced.length > 9) add(1, 'err', 'La cédula del jefe debe tener entre 6 y 9 dígitos');
+    if (!d.jefe.nombres.trim()) add(1, 'err', 'Falta el nombre del jefe');
+    if (!d.jefe.apellidos.trim()) add(1, 'warn', 'Falta el apellido del jefe');
+    if (!d.jefe.sexo) add(1, 'warn', 'Falta el sexo del jefe');
+    if (!d.jefe.fnac) add(1, 'warn', 'Falta la fecha de nacimiento del jefe');
+    if (!digits(d.jefe.telefono)) add(1, 'warn', 'Falta el teléfono del jefe');
+    var seen = {}; if (ced) seen[ced] = 1;
+    d.integrantes.forEach(function (x, i) {
+      var n = 'Integrante ' + (i + 1) + (x.nombres.trim() ? ' (' + x.nombres.trim() + ')' : ''), c = digits(x.cedula);
+      if (!x.nombres.trim()) add(2, 'warn', n + ': falta el nombre');
+      if (!x.fnac) add(2, 'warn', n + ': falta la fecha de nacimiento');
+      if (!x.sexo) add(2, 'warn', n + ': falta el sexo');
+      if (!x.parentesco) add(2, 'warn', n + ': falta el parentesco');
+      if (c && (c.length < 6 || c.length > 9)) add(2, 'err', n + ': la cédula debe tener entre 6 y 9 dígitos');
+      else if (c && c !== ced) { if (seen[c]) add(2, 'err', n + ': la cédula está repetida en esta familia'); seen[c] = 1; }
+    });
+    return out;
+  }
+  function stepperHTML(r) {
+    var pr = problems(r);
+    return '<div class="steps" role="tablist">' + STEPS.map(function (nm, i) {
+      var mine = pr.filter(function (x) { return x.step === i; }), bad = mine.some(function (x) { return x.lvl === 'err'; });
+      var cls = (S.step === i ? ' act' : '') + (i < 3 && !mine.length ? ' ok' : '') + (i < 3 && bad && S.step !== i && (r.ready || S.step === 3) ? ' bad' : '');
+      return '<button type="button" class="st' + cls + '" data-act="step" data-s="' + i + '" role="tab" aria-selected="' + (S.step === i) + '"><span class="dotn">' + ((i < 3 && !mine.length && S.step !== i) ? ico('check') : (i + 1)) + '</span><span>' + nm + '</span></button>';
+    }).join('') + '</div>';
+  }
+  function integHTML(d, editable) {
+    var h = '<h2>Integrantes (' + d.integrantes.length + ')</h2>';
+    if (!d.integrantes.length) h += '<div class="empty" style="min-height:120px"><span>Aún no hay más personas en esta familia.</span></div>';
+    d.integrantes.forEach(function (p, i) {
+      var b = 'integrantes.' + i + '.', nm = ((p.nombres || '') + ' ' + (p.apellidos || '')).trim() || 'Nuevo integrante', a = age(p.fnac);
+      h += '<details class="integ"' + (!p.nombres || i === d.integrantes.length - 1 ? ' open' : '') + '><summary><span class="av">' + esc(nm.charAt(0).toUpperCase()) + '</span><span class="tt">' + esc(nm) + '<small>' + esc(OPT_LABEL('par', p.parentesco) || 'sin parentesco') + (a !== '' ? ' · ' + a + ' años' : '') + '</small></span></summary><div class="ib">' +
+        '<div class="row">' + F('Nombres', b + 'nombres') + F('Apellidos', b + 'apellidos') + '</div><div class="row">' + F('Fecha de nacimiento', b + 'fnac', { type: 'date' }) + F('Sexo', b + 'sexo', { sel: OPT.sexo }) + '</div>' +
+        '<div class="row">' + F('Parentesco', b + 'parentesco', { sel: OPT.par }) + F('Cédula (si tiene)', b + 'cedula', { im: 'numeric' }) + '</div><div class="row">' + F('Nivel de estudio', b + 'estudio', { sel: OPT.est }) + F('Ocupación', b + 'ocupacion') + '</div>' +
+        F('Condición de salud (opcional)', b + 'salud') + (editable ? '<button class="bad" type="button" data-act="del" data-i="' + i + '" style="margin-top:10px">Quitar integrante</button>' : '') + '</div></details>';
+    });
+    return h + (editable ? '<button type="button" data-act="add" style="width:100%;margin-top:4px">+ Agregar integrante</button>' : '');
+  }
+  function OPT_LABEL(k, v) { if (!v) return ''; var o = (OPT[k] || []).filter(function (x) { return (Array.isArray(x) ? x[0] : x) === v; })[0]; return o ? (Array.isArray(o) ? o[1] : o) : (v || ''); }
+  function resumenHTML(r, pr) {
+    var d = r.data, j = d.jefe, a = age(j.fnac), kv = function (k, v) { return '<div class="kv"><span>' + k + '</span><b>' + (esc(v) || '<i class="mute">—</i>') + '</b></div>'; };
+    var srv = ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return '<span class="badge ' + (d.servicios[k] === 'si' ? 'aprobado' : '') + '">' + k + '</span>'; }).join('');
+    var h = '<div class="sumgrid"><div class="card"><div class="sumh"><b>Vivienda</b><button type="button" class="ghost sm" data-act="step" data-s="0">Editar</button></div>' + kv('Calle / sector', d.zona) + kv('Dirección', d.direccion) + kv('Tipo', OPT_LABEL('tipo', d.tipo)) + '<div style="margin-top:8px">' + srv + '</div></div>' +
+      '<div class="card"><div class="sumh"><b>Jefe de casa</b><button type="button" class="ghost sm" data-act="step" data-s="1">Editar</button></div>' + kv('Nombre', ((j.nombres || '') + ' ' + (j.apellidos || '')).trim()) + kv('Cédula', j.cedula) + kv('Sexo', OPT_LABEL('sexo', j.sexo)) + kv('Edad', a === '' ? '' : a + ' años') + kv('Teléfono', j.telefono) + '</div></div>' +
+      '<div class="card"><div class="sumh"><b>Integrantes (' + d.integrantes.length + ')</b><button type="button" class="ghost sm" data-act="step" data-s="2">Editar</button></div>' +
+      (d.integrantes.length ? d.integrantes.map(function (p) { var n = ((p.nombres || '') + ' ' + (p.apellidos || '')).trim() || 'Sin nombre', x = age(p.fnac); return '<div class="kv"><span>' + esc(n) + '</span><b>' + esc(OPT_LABEL('par', p.parentesco) || '—') + (x !== '' ? ' · ' + x : '') + '</b></div>'; }).join('') : '<p class="mini" style="margin:0">Sin integrantes adicionales.</p>') + '</div>';
+    var errs = pr.filter(function (x) { return x.lvl === 'err'; }), warns = pr.filter(function (x) { return x.lvl === 'warn'; });
+    var li = function (x) { return '<li><button type="button" class="lk" data-act="step" data-s="' + x.step + '">' + esc(x.msg) + '</button></li>'; };
+    if (errs.length) h += '<div class="note bad"><b>Hay que corregir antes de enviar</b><ul class="plist">' + errs.map(li).join('') + '</ul></div>';
+    if (warns.length) h += '<div class="note"><b>Datos que conviene completar</b> (no impiden enviar)<ul class="plist">' + warns.slice(0, 8).map(li).join('') + (warns.length > 8 ? '<li class="mute">y ' + (warns.length - 8) + ' más…</li>' : '') + '</ul></div>';
+    if (!errs.length && !warns.length) h += '<div class="note ok"><b>Todo en orden.</b> La familia está lista para enviarse.</div>';
+    return h + '<div id="dupchk"></div>';
+  }
+  function fillDups() {
+    var el = $('#dupchk'); if (!el || !S.cur) return;
+    DB.all().then(function (all) {
+      var dups = S.user.r === 'censista' ? localDups(S.cur, all) : [], el2 = $('#dupchk'); if (!el2) return;
+      el2.innerHTML = dups.length ? '<div class="note bad"><b>Datos repetidos:</b> ' + dups.map(function (x) { return esc((KIND[x.kind] || x.kind).toLowerCase() + ' ' + x.value + (x.where ? ' (' + x.where + ')' : '')); }).join(', ') + '. Corrígelo o pide al líder una excepción.</div>' : '';
+    });
+  }
   function formHTML() {
     var r = S.cur, d = r.data, role = S.user.r, editable = role !== 'auditor' && !inBaja(r) && !(role === 'censista' && r.estado === 'aprobado');
+    if (S.step == null) S.step = 0;
+    var pr = problems(r), last = S.step === 3;
     var h = '<button class="ghost hide-wide" data-act="back">← Volver</button><h1>' + (r.version ? 'Familia' : 'Nueva familia') + ' ' + (inBaja(r) ? '<span class="badge baja">baja</span>' : '<span class="badge ' + r.estado + '">' + r.estado + '</span>') + '</h1>';
     if (r.estado === 'devuelto' && r.observacion) h += '<div class="note">Devuelto por el líder: ' + esc(r.observacion) + '</div>';
     if (r.syncError) h += '<div class="note bad">' + esc(r.syncError) + '</div>';
     h += bajaNoteHTML(r);
     h += dupsHTML(r);
     if (r.conflict || r.hasConflict) h += '<div class="card"><b>⚠ Choque de versiones</b><p class="mini" style="text-align:left">Esta familia se modificó en dos lugares. Ninguna versión se pierde: tú eliges cuál queda.</p>' + (r.conflict ? '<button class="pri" data-act="conflict" data-id="' + r.conflict.id + '" style="width:100%">Ver las dos versiones y elegir</button>' : '') + '</div>';
-    h += '<fieldset ' + (editable ? '' : 'disabled') + '><h2>VIVIENDA</h2><div class="card">' +
+    h += stepperHTML(r) + '<div class="stepbody">';
+    if (S.step === 0) h += '<fieldset ' + (editable ? '' : 'disabled') + '><h2>Vivienda</h2><div class="card">' +
       F('Calle / sector', 'zona', { dis: role !== 'lider' }) + F('Dirección o referencia', 'direccion') + F('Tipo de vivienda', 'tipo', { sel: OPT.tipo }) +
-      '<div class="row3">' + ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return F(k[0].toUpperCase() + k.slice(1), 'servicios.' + k, { sel: OPT.srv }); }).join('') + '</div></div>' +
-      '<h2>JEFE DE CASA</h2><div class="card">' + F('Cédula', 'jefe.cedula', { im: 'numeric' }) + '<div class="row">' + F('Nombres', 'jefe.nombres') + F('Apellidos', 'jefe.apellidos') + '</div><div class="row">' + F('Sexo', 'jefe.sexo', { sel: OPT.sexo }) + F('Fecha de nacimiento', 'jefe.fnac', { type: 'date' }) + '</div><div class="row">' + F('Teléfono', 'jefe.telefono', { type: 'tel' }) + F('Correo (opcional)', 'jefe.correo', { type: 'email' }) + '</div>' + F('Programas sociales (opcional)', 'programas') + '</div>' +
-      '<h2>INTEGRANTES (' + d.integrantes.length + ')</h2>';
-    d.integrantes.forEach(function (p, i) {
-      var b = 'integrantes.' + i + '.';
-      h += '<div class="card"><div class="row">' + F('Nombres', b + 'nombres') + F('Apellidos', b + 'apellidos') + '</div><div class="row">' + F('Fecha de nacimiento', b + 'fnac', { type: 'date' }) + F('Sexo', b + 'sexo', { sel: OPT.sexo }) + '</div>' +
-        '<div class="row">' + F('Parentesco', b + 'parentesco', { sel: OPT.par }) + F('Cédula (si tiene)', b + 'cedula', { im: 'numeric' }) + '</div><div class="row">' + F('Nivel de estudio', b + 'estudio', { sel: OPT.est }) + F('Ocupación', b + 'ocupacion') + '</div>' +
-        F('Condición de salud (opcional)', b + 'salud') + (editable ? '<button class="bad" data-act="del" data-i="' + i + '" style="margin-top:10px">Quitar integrante</button>' : '') + '</div>';
-    });
-    h += (editable ? '<button data-act="add" style="width:100%">+ Agregar integrante</button>' : '') + '</fieldset><p id="saved" class="saved" style="margin-top:14px">' + (r.dirty ? 'Guardado en este dispositivo ✓' : 'Sincronizado ✓') + '</p><div class="err" id="fe"></div>';
-    if (editable && role !== 'auditor') h += '<button class="pri" data-act="ready" style="width:100%">' + (r.ready && r.estado !== 'devuelto' && r.estado !== 'bloqueado' ? 'Marcado como completo ✓' : 'Completar y enviar') + '</button>';
-    if (role === 'lider' && !r.dirty && r.version) {
-      if (r.estado === 'enviado') h += '<h2>REVISIÓN</h2><div class="card"><label>Observación (obligatoria para devolver)<textarea id="obs" rows="2"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="approve">Aprobar</button></div></div>';
-      if (r.estado === 'bloqueado') h += '<h2>EXCEPCIÓN</h2><div class="card"><label>Motivo para autorizar el dato repetido (queda en la bitácora)<textarea id="obs" rows="2" placeholder="Ej.: dos familias viven en la misma casa"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="exception">Autorizar excepción</button></div></div>';
+      '<div class="row3">' + ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return F(k[0].toUpperCase() + k.slice(1), 'servicios.' + k, { sel: OPT.srv }); }).join('') + '</div></div></fieldset>';
+    else if (S.step === 1) h += '<fieldset ' + (editable ? '' : 'disabled') + '><h2>Jefe de casa</h2><div class="card">' + F('Cédula', 'jefe.cedula', { im: 'numeric' }) + '<div class="row">' + F('Nombres', 'jefe.nombres') + F('Apellidos', 'jefe.apellidos') + '</div><div class="row">' + F('Sexo', 'jefe.sexo', { sel: OPT.sexo }) + F('Fecha de nacimiento', 'jefe.fnac', { type: 'date' }) + '</div><div class="row">' + F('Teléfono', 'jefe.telefono', { type: 'tel' }) + F('Correo (opcional)', 'jefe.correo', { type: 'email' }) + '</div>' + F('Programas sociales (opcional)', 'programas') + '</div></fieldset>';
+    else if (S.step === 2) h += '<fieldset ' + (editable ? '' : 'disabled') + '>' + integHTML(d, editable) + '</fieldset>';
+    else h += '<h2>Resumen</h2>' + resumenHTML(r, pr);
+    h += '</div><p id="saved" class="saved" style="margin-top:14px">' + (r.dirty ? 'Guardado en este dispositivo ✓' : 'Sincronizado ✓') + '</p><div class="err" id="fe"></div>';
+    h += '<div class="stepnav">' + (S.step > 0 ? '<button type="button" data-act="step" data-s="prev">← Atrás</button>' : '<span></span>') +
+      (!last ? '<button type="button" class="pri" data-act="step" data-s="next">Siguiente →</button>' : (editable ? '<button class="pri" data-act="ready">' + (r.ready && r.estado !== 'devuelto' && r.estado !== 'bloqueado' ? 'Marcado como completo ✓' : 'Completar y enviar') + '</button>' : '<span></span>')) + '</div>';
+    if (last && role === 'lider' && !r.dirty && r.version) {
+      if (r.estado === 'enviado') h += '<h2>Revisión</h2><div class="card"><label>Observación (obligatoria para devolver)<textarea id="obs" rows="2"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="approve">Aprobar</button></div></div>';
+      if (r.estado === 'bloqueado') h += '<h2>Excepción</h2><div class="card"><label>Motivo para autorizar el dato repetido (queda en la bitácora)<textarea id="obs" rows="2" placeholder="Ej.: dos familias viven en la misma casa"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="exception">Autorizar excepción</button></div></div>';
     }
-    return h + bajaHTML(r, role);
+    return h + (last ? bajaHTML(r, role) : '');
   }
 
   // ----- Bajas de familias -----
@@ -590,8 +658,12 @@
     if (t.id === 'chip') { if (!S.token) { render(); return; } sync(true); return; }
     if (t.dataset.tab) { flush().then(function () { S.tab = t.dataset.tab; S.cur = null; S.confl = null; render(); }); return; }
     var a = t.dataset.act, err = function (m) { var x = $('#fe') || $('#ae') || $('#ce') || $('#le'); if (x) x.textContent = m; };
-    if (a === 'new') { S.tab = 'censo'; S.confl = null; tabs(); S.cur = newRec(); DB.put(S.cur).then(function () { pushView(); showDetail(); }); }
-    else if (a === 'open') { flush().then(function () { return DB.get(t.dataset.id); }).then(function (r) { var had = !!S.cur; S.cur = r; if (!had) pushView(); showDetail(); }); }
+    if (a === 'new') { S.tab = 'censo'; S.confl = null; S.step = 0; tabs(); S.cur = newRec(); DB.put(S.cur).then(function () { pushView(); showDetail(); }); }
+    else if (a === 'step') {
+      var to = t.dataset.s; to = to === 'next' ? Math.min(3, S.step + 1) : to === 'prev' ? Math.max(0, S.step - 1) : Number(to);
+      flush().then(function () { S.step = to; showDetail(); var m = document.querySelector('.stepbody'); if (m && m.scrollIntoView && !isWide()) window.scrollTo(0, 0); });
+    }
+    else if (a === 'open') { flush().then(function () { return DB.get(t.dataset.id); }).then(function (r) { var had = !!S.cur; S.cur = r; S.step = (r.version && r.estado !== 'borrador') ? 3 : 0; if (!had) pushView(); showDetail(); }); }
     else if (a === 'back') { goBack(); }
     else if (a === 'filter') { S.filter = t.dataset.f; censoView(); }
     else if (a === 'conflict') { openConflict(t.dataset.id); }
@@ -599,9 +671,8 @@
     else if (a === 'add') { S.cur.data.integrantes.push({ nombres: '', apellidos: '', fnac: '', sexo: '', parentesco: '', cedula: '', estudio: '', ocupacion: '', salud: '' }); touch(S.cur); flush().then(showDetail); }
     else if (a === 'del') { S.cur.data.integrantes.splice(Number(t.dataset.i), 1); touch(S.cur); flush().then(showDetail); }
     else if (a === 'ready') {
-      var d = S.cur.data, ced = digits(d.jefe.cedula);
-      if (ced.length < 6 || ced.length > 9) return err('La cédula del jefe debe tener entre 6 y 9 dígitos.');
-      if (!d.jefe.nombres.trim() || !d.direccion.trim()) return err('Faltan el nombre del jefe o la dirección.');
+      var bad = problems(S.cur).filter(function (x) { return x.lvl === 'err'; });
+      if (bad.length) { S.step = 3; showDetail(); return; }
       DB.all().then(function (all) {
         var dups = S.user.r === 'censista' ? localDups(S.cur, all) : [];
         if (dups.length) return err('No se puede enviar: ya existe ' + dups.map(function (x) { return (KIND[x.kind] || x.kind).toLowerCase() + ' ' + x.value + (x.where ? ' (' + x.where + ')' : ''); }).join(', ') + '. Corrígelo o pide a un líder una excepción.');

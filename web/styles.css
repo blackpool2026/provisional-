@@ -110,6 +110,38 @@ nav#tabs button.fab .ic{width:28px;height:28px;stroke-width:2.4}
 .sw input{appearance:none;-webkit-appearance:none;width:48px;height:28px;border-radius:999px;background:var(--field);border:1px solid var(--line);position:relative;cursor:pointer;flex:0 0 auto;padding:0}
 .sw input:before{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:var(--mute);transition:.15s}
 .sw input:checked{background:var(--acc);border-color:var(--acc)}.sw input:checked:before{left:23px;background:var(--on)}
+/* Formulario por pasos */
+.steps{display:flex;margin:8px 0 20px}
+.steps .st{flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;border:0;background:transparent;min-height:0;padding:0;color:var(--mute);font-size:12px;position:relative}
+.steps .st:not(:last-child):after{content:"";position:absolute;top:17px;left:calc(50% + 22px);right:calc(-50% + 22px);height:2px;background:var(--line);transition:background .3s}
+.steps .st.ok:not(:last-child):after{background:var(--acc)}
+.steps .dotn{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;border:1.5px solid var(--line);background:var(--card);font-weight:700;font-size:14px;transition:all .2s ease}
+.steps .dotn .ic{width:18px;height:18px;stroke-width:2.6}
+.steps .st.act{color:var(--text);font-weight:600}
+.steps .st.act .dotn{background:var(--acc);border-color:var(--acc);color:var(--on);box-shadow:0 0 0 5px color-mix(in srgb,var(--acc) 20%,transparent)}
+.steps .st.ok .dotn{border-color:var(--acc);color:var(--acc)}.steps .st.bad .dotn{border-color:var(--bad);color:var(--bad)}
+.stepbody{animation:rise .2s ease both}
+.stepnav{display:flex;justify-content:space-between;gap:12px;margin-top:16px;position:sticky;bottom:calc(92px + var(--sab));padding:12px 0 2px;background:linear-gradient(transparent,var(--bg) 40%)}
+.stepnav button{flex:1;max-width:260px;white-space:nowrap;padding-left:10px;padding-right:10px}.stepnav button.pri{flex:1.7;max-width:320px}.stepnav button.pri:only-child{margin-left:auto}.stepnav span{flex:1}
+@media(min-width:900px){.stepnav{bottom:0;padding-bottom:10px}.stepnav button{flex:0 0 auto;min-width:150px}.stepnav button.pri{margin-left:auto}}
+details.integ{background:var(--card2);border:1px solid var(--line);border-radius:16px;margin-bottom:10px;overflow:hidden}
+details.integ summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:12px;padding:12px 14px;min-height:60px}
+details.integ summary::-webkit-details-marker{display:none}
+details.integ summary:after{content:"";margin-left:auto;width:9px;height:9px;border-right:2px solid var(--mute);border-bottom:2px solid var(--mute);transform:rotate(45deg);transition:transform .2s}
+details.integ[open] summary:after{transform:rotate(-135deg)}
+details.integ .av{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;font-weight:800;background:color-mix(in srgb,var(--acc) 16%,transparent);color:var(--acc);flex:0 0 auto}
+details.integ .tt{display:flex;flex-direction:column;font-weight:600;min-width:0}.details.integ .tt,details.integ .tt small{font-weight:400}
+details.integ .tt small{color:var(--mute);font-size:13px}
+details.integ .ib{padding:0 14px 14px;border-top:1px solid var(--line)}
+.sumgrid{display:grid;grid-template-columns:1fr;gap:0 16px}
+@media(min-width:900px){.sumgrid{grid-template-columns:1fr 1fr}}
+.sumh{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+button.ghost.sm{min-height:34px;padding:4px 14px;font-size:13px;border-radius:999px}
+.mute{color:var(--mute);font-style:normal}
+.note.ok{border-color:var(--ok)}
+ul.plist{margin:6px 0 0;padding-left:18px}
+button.lk{all:unset;cursor:pointer;color:var(--text);text-decoration:underline;text-decoration-color:var(--mute);text-underline-offset:3px}
+button.lk:hover{color:var(--acc)}
 /* Choque: dos versiones lado a lado */
 .cmp{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
 .cmp .col{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:10px;min-width:0}
