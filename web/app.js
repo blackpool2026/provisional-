@@ -50,7 +50,7 @@
     document.body.classList.toggle('compact', ls.get('compact') === '1');
   }
   applyPrefs();
-  var cfg = window.PROVISIONAL_CONFIG || {}, APP_VERSION = cfg.appVersion || '0.6.0', LIMIT72 = 72 * 3600e3, ROWS_MAX = 200;
+  var cfg = window.PROVISIONAL_CONFIG || {}, APP_VERSION = cfg.appVersion || '0.6.1', LIMIT72 = 72 * 3600e3, ROWS_MAX = 200;
   var S = {
     base: ls.get('api_base') != null ? ls.get('api_base') : (cfg.apiBase || ''),
     token: ls.get('token'), user: null, tab: 'censo', cur: null, confl: null, q: '', filter: '', online: navigator.onLine !== false,
@@ -70,6 +70,25 @@
     usuario_invalido: 'Usuario inválido (3-30 letras, números, punto o guion)', calle_requerida: 'Indica la calle del censista', solo_se_aprueba_lo_enviado: 'Solo se puede aprobar lo que fue enviado',
     cedula_repetida_en_hogar: 'Una cédula aparece dos veces en la misma familia', cedula_integrante_invalida: 'Una cédula de integrante no es válida', no_puedes_desactivarte: 'No puedes desactivarte a ti mismo'
   };
+  function cap(t) { return String(t || '').replace(/(^|[\s\-'])([a-z\u00E0-\u00FF])/g, function (m, a, b) { return a + b.toUpperCase(); }); }
+  function pl(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+  function errMsg(e, fb) {
+    if (ERR[e.message]) return ERR[e.message];
+    if (e.status === 404) return 'El servidor no reconoce esta acción: está desactualizado. Copia los archivos nuevos en la carpeta del servidor y reinícialo (mira "Versión del servidor" en Ajustes).';
+    if (e.status) return (fb || 'No se pudo completar') + ' (' + e.message + ')';
+    return 'Necesitas conexión para esto.';
+  }
+  function ask(msg, okText, danger) {
+    return new Promise(function (res) {
+      var m = document.createElement('div'); m.className = 'modal';
+      m.innerHTML = '<div class="mbox" role="dialog" aria-modal="true"><p>' + esc(msg) + '</p><div class="bar"><button type="button" data-m="0">Cancelar</button><button type="button" class="' + (danger ? 'bad' : 'pri') + '" data-m="1">' + esc(okText || 'Aceptar') + '</button></div></div>';
+      function done(v) { document.removeEventListener('keydown', key); m.remove(); res(v); }
+      function key(e) { if (e.key === 'Escape') done(false); }
+      m.addEventListener('click', function (e) { var b = e.target.closest && e.target.closest('[data-m]'); if (b) done(b.dataset.m === '1'); else if (e.target === m) done(false); });
+      document.addEventListener('keydown', key); document.body.appendChild(m);
+      var f = m.querySelector('[data-m="1"]'); if (f) f.focus();
+    });
+  }
   var KIND = { cedula: 'Cédula', telefono: 'Teléfono', direccion: 'Dirección' };
 
   function expire() { S.expired = true; S.token = null; ls.del('token'); S.cur = null; S.confl = null; render(); }
@@ -100,9 +119,17 @@
       estado: 'borrador', ready: false, version: 0, observacion: '', dirty: true, rev: 1, op: uuid(), dups: [], conflict: null, updated_at: new Date().toISOString(), created_by: S.user.u };
   }
   var readyOf = function (e) { return e === 'enviado' || e === 'aprobado' || e === 'bloqueado'; };
+  // Rellena lo que falte (registros viejos o hechos por otra vía) para que la pantalla nunca falle
+  function fillData(d) {
+    d = d || {}; d.zona = d.zona || ''; d.direccion = d.direccion || ''; d.tipo = d.tipo || 'casa'; d.programas = d.programas || '';
+    d.servicios = d.servicios || {}; ['agua', 'luz', 'gas', 'aseo', 'internet'].forEach(function (k) { if (!d.servicios[k]) d.servicios[k] = ''; });
+    d.jefe = d.jefe || {}; ['cedula', 'nombres', 'apellidos', 'sexo', 'fnac', 'telefono', 'correo'].forEach(function (k) { if (d.jefe[k] == null) d.jefe[k] = ''; });
+    if (!Array.isArray(d.integrantes)) d.integrantes = [];
+    return d;
+  }
   function fromServer(it, old) {
     var r = old || {};
-    r.id = it.id; r.data = it.data; r.estado = it.estado; r.observacion = it.observacion; r.version = it.version; r.ready = readyOf(it.estado); r.dups = it.dups || [];
+    r.id = it.id; r.data = fillData(it.data); r.estado = it.estado; r.observacion = it.observacion; r.version = it.version; r.ready = readyOf(it.estado); r.dups = it.dups || [];
     r.dirty = false; r.rev = r.rev || 0; r.conflict = null; r.blocked = false; r.syncError = ''; r.hasConflict = !!it.has_conflict; r.baja = it.baja || null; r.updated_at = it.updated_at; r.created_by = it.created_by;
     return r;
   }
@@ -145,7 +172,7 @@
   }
 
   // ---------- Sincronización: lotes pequeños, idempotente, reintentos con espera creciente ----------
-  function scheduleSync() { clearTimeout(syncT); if (S.token && navigator.onLine !== false) syncT = setTimeout(function () { sync(); }, 2500); }
+  function scheduleSync() { clearTimeout(syncT); if (S.token && navigator.onLine !== false) syncT = setTimeout(function () { sync(); }, S.cur ? 15000 : 2500); }
   function retryLater() { S.backoff = Math.min(300000, (S.backoff || 5000) * 2); clearTimeout(retryT); retryT = setTimeout(function () { sync(); }, S.backoff); }
   function sync(manual) {
     if (S.syncing || !S.token) return Promise.resolve();
@@ -362,10 +389,10 @@
       var total = rows.length; rows = rows.slice(0, ROWS_MAX);
       if (!rows.length) return '<p class="mini">' + (f === 'bajas' ? 'No hay familias dadas de baja.' : all.length ? 'Sin resultados.' : 'Aún no hay familias. Toca "+ Nueva familia" para empezar; funciona sin internet.') + '</p>';
       return rows.map(function (r) {
-        var j = r.data.jefe, name = (j.nombres + ' ' + j.apellidos).trim() || '(sin nombre)';
+        var j = r.data.jefe, name = cap((j.nombres + ' ' + j.apellidos).trim()) || '(sin nombre)';
         return '<button class="item' + (S.cur && S.cur.id === r.id ? ' sel' : '') + '" data-act="open" data-id="' + r.id + '"><span class="av">' + (/[A-Za-z0-9\u00C0-\u017F]/.test(name.charAt(0)) ? esc(name.charAt(0).toUpperCase()) : ico('home')) + '</span><span class="t">' + esc(name) + '</span>' + (inBaja(r) ? '<span class="badge baja">baja</span>' : '<span class="badge ' + r.estado + '">' + r.estado + '</span>') + (r.baja && r.baja.estado === 'solicitada' ? '<span class="badge pend">baja solicitada</span>' : '') +
           (r.conflict || r.hasConflict ? '<span class="badge devuelto">⚠ choque</span>' : '') + (r.dirty ? '<span class="badge pend">pendiente</span>' : '') +
-          '<div class="s">C.I. ' + esc(j.cedula || '—') + ' · ' + esc(r.data.zona || 'sin calle') + ' · ' + r.data.integrantes.length + ' integrantes</div></button>';
+          '<div class="s">C.I. ' + esc(j.cedula || '—') + ' · ' + esc(r.data.zona || 'sin calle') + ' · ' + pl(r.data.integrantes.length, 'integrante') + '</div></button>';
       }).join('') + (total > ROWS_MAX ? '<p class="mini">Mostrando ' + ROWS_MAX + ' de ' + total + '. Usa el buscador para afinar.</p>' : '');
     });
   }
@@ -453,7 +480,7 @@
     var h = '<h2>Integrantes (' + d.integrantes.length + ')</h2>';
     if (!d.integrantes.length) h += '<div class="empty" style="min-height:120px"><span>Aún no hay más personas en esta familia.</span></div>';
     d.integrantes.forEach(function (p, i) {
-      var b = 'integrantes.' + i + '.', nm = ((p.nombres || '') + ' ' + (p.apellidos || '')).trim() || 'Nuevo integrante', a = age(p.fnac);
+      var b = 'integrantes.' + i + '.', nm = cap(((p.nombres || '') + ' ' + (p.apellidos || '')).trim()) || 'Nuevo integrante', a = age(p.fnac);
       h += '<details class="integ"' + (!p.nombres || i === d.integrantes.length - 1 ? ' open' : '') + '><summary><span class="av">' + esc(nm.charAt(0).toUpperCase()) + '</span><span class="tt">' + esc(nm) + '<small>' + esc(OPT_LABEL('par', p.parentesco) || 'sin parentesco') + (a !== '' ? ' · ' + a + ' años' : '') + '</small></span></summary><div class="ib">' +
         '<div class="row">' + F('Nombres', b + 'nombres') + F('Apellidos', b + 'apellidos') + '</div><div class="row">' + F('Fecha de nacimiento', b + 'fnac', { type: 'date' }) + F('Sexo', b + 'sexo', { sel: OPT.sexo }) + '</div>' +
         '<div class="row">' + F('Parentesco', b + 'parentesco', { sel: OPT.par }) + F('Cédula (si tiene)', b + 'cedula', { im: 'numeric' }) + '</div><div class="row">' + F('Nivel de estudio', b + 'estudio', { sel: OPT.est }) + F('Ocupación', b + 'ocupacion') + '</div>' +
@@ -466,14 +493,14 @@
     var d = r.data, j = d.jefe, a = age(j.fnac), kv = function (k, v) { return '<div class="kv"><span>' + k + '</span><b>' + (esc(v) || '<i class="mute">—</i>') + '</b></div>'; };
     var srv = ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return '<span class="badge ' + (d.servicios[k] === 'si' ? 'aprobado' : '') + '">' + k + '</span>'; }).join('');
     var h = '<div class="sumgrid"><div class="card"><div class="sumh"><b>Vivienda</b><button type="button" class="ghost sm" data-act="step" data-s="0">Editar</button></div>' + kv('Calle / sector', d.zona) + kv('Dirección', d.direccion) + kv('Tipo', OPT_LABEL('tipo', d.tipo)) + '<div style="margin-top:8px">' + srv + '</div></div>' +
-      '<div class="card"><div class="sumh"><b>Jefe de casa</b><button type="button" class="ghost sm" data-act="step" data-s="1">Editar</button></div>' + kv('Nombre', ((j.nombres || '') + ' ' + (j.apellidos || '')).trim()) + kv('Cédula', j.cedula) + kv('Sexo', OPT_LABEL('sexo', j.sexo)) + kv('Edad', a === '' ? '' : a + ' años') + kv('Teléfono', j.telefono) + '</div></div>' +
+      '<div class="card"><div class="sumh"><b>Jefe de casa</b><button type="button" class="ghost sm" data-act="step" data-s="1">Editar</button></div>' + kv('Nombre', cap(((j.nombres || '') + ' ' + (j.apellidos || '')).trim())) + kv('Cédula', j.cedula) + kv('Sexo', OPT_LABEL('sexo', j.sexo)) + kv('Edad', a === '' ? '' : a + ' años') + kv('Teléfono', j.telefono) + '</div></div>' +
       '<div class="card"><div class="sumh"><b>Integrantes (' + d.integrantes.length + ')</b><button type="button" class="ghost sm" data-act="step" data-s="2">Editar</button></div>' +
-      (d.integrantes.length ? d.integrantes.map(function (p) { var n = ((p.nombres || '') + ' ' + (p.apellidos || '')).trim() || 'Sin nombre', x = age(p.fnac); return '<div class="kv"><span>' + esc(n) + '</span><b>' + esc(OPT_LABEL('par', p.parentesco) || '—') + (x !== '' ? ' · ' + x : '') + '</b></div>'; }).join('') : '<p class="mini" style="margin:0">Sin integrantes adicionales.</p>') + '</div>';
+      (d.integrantes.length ? d.integrantes.map(function (p) { var n = cap(((p.nombres || '') + ' ' + (p.apellidos || '')).trim()) || 'Sin nombre', x = age(p.fnac); return '<div class="kv"><span>' + esc(n) + '</span><b>' + esc(OPT_LABEL('par', p.parentesco) || '—') + (x !== '' ? ' · ' + x : '') + '</b></div>'; }).join('') : '<p class="mini" style="margin:0">Sin integrantes adicionales.</p>') + '</div>';
     var errs = pr.filter(function (x) { return x.lvl === 'err'; }), warns = pr.filter(function (x) { return x.lvl === 'warn'; });
     var li = function (x) { return '<li><button type="button" class="lk" data-act="step" data-s="' + x.step + '">' + esc(x.msg) + '</button></li>'; };
     if (errs.length) h += '<div class="note bad"><b>Hay que corregir antes de enviar</b><ul class="plist">' + errs.map(li).join('') + '</ul></div>';
     if (warns.length) h += '<div class="note"><b>Datos que conviene completar</b> (no impiden enviar)<ul class="plist">' + warns.slice(0, 8).map(li).join('') + (warns.length > 8 ? '<li class="mute">y ' + (warns.length - 8) + ' más…</li>' : '') + '</ul></div>';
-    if (!errs.length && !warns.length) h += '<div class="note ok"><b>Todo en orden.</b> La familia está lista para enviarse.</div>';
+    if (!errs.length && !warns.length) h += '<div class="note ok"><b>Todo en orden.</b>' + (r.estado === 'borrador' || r.estado === 'devuelto' ? ' La familia está lista para enviarse.' : '') + '</div>';
     return h + '<div id="dupchk"></div>';
   }
   function fillDups() {
@@ -502,7 +529,7 @@
     else h += '<h2>Resumen</h2>' + resumenHTML(r, pr);
     h += '</div><p id="saved" class="saved" style="margin-top:14px">' + (r.dirty ? 'Guardado en este dispositivo ✓' : 'Sincronizado ✓') + '</p><div class="err" id="fe"></div>';
     h += '<div class="stepnav">' + (S.step > 0 ? '<button type="button" data-act="step" data-s="prev">← Atrás</button>' : '<span></span>') +
-      (!last ? '<button type="button" class="pri" data-act="step" data-s="next">Siguiente →</button>' : (editable ? '<button class="pri" data-act="ready">' + (r.ready && r.estado !== 'devuelto' && r.estado !== 'bloqueado' ? 'Marcado como completo ✓' : 'Completar y enviar') + '</button>' : '<span></span>')) + '</div>';
+      (!last ? '<button type="button" class="pri" data-act="step" data-s="next">Siguiente →</button>' : (editable && r.estado !== 'aprobado' ? '<button class="pri" data-act="ready">' + (r.ready && r.estado !== 'devuelto' && r.estado !== 'bloqueado' ? 'Marcado como completo ✓' : 'Completar y enviar') + '</button>' : '<span></span>')) + '</div>';
     if (last && role === 'lider' && !r.dirty && r.version) {
       if (r.estado === 'enviado') h += '<h2>Revisión</h2><div class="card"><label>Observación (obligatoria para devolver)<textarea id="obs" rows="2"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="approve">Aprobar</button></div></div>';
       if (r.estado === 'bloqueado') h += '<h2>Excepción</h2><div class="card"><label>Motivo para autorizar el dato repetido (queda en la bitácora)<textarea id="obs" rows="2" placeholder="Ej.: dos familias viven en la misma casa"></textarea></label><div class="bar"><button class="bad" data-act="return">Devolver</button><button class="pri" data-act="exception">Autorizar excepción</button></div></div>';
@@ -533,7 +560,7 @@
   function summ(d) {
     var j = d.jefe || {}, sv = d.servicios || {};
     return [['Calle', d.zona], ['Dirección', d.direccion], ['Tipo', d.tipo], ['Servicios (agua/luz/gas/aseo/internet)', ['agua', 'luz', 'gas', 'aseo', 'internet'].map(function (k) { return sv[k] || '—'; }).join(' / ')],
-      ['Jefe', ((j.nombres || '') + ' ' + (j.apellidos || '')).trim()], ['Cédula del jefe', j.cedula], ['Teléfono', j.telefono], ['Correo', j.correo], ['Programas sociales', d.programas],
+      ['Jefe', cap(((j.nombres || '') + ' ' + (j.apellidos || '')).trim())], ['Cédula del jefe', j.cedula], ['Teléfono', j.telefono], ['Correo', j.correo], ['Programas sociales', d.programas],
       ['Integrantes', (d.integrantes || []).map(function (p) { return ((p.nombres || '') + ' ' + (p.apellidos || '')).trim() + (p.fnac ? ' (' + p.fnac + ')' : ''); }).join('; ')]];
   }
   function openConflict(id) {
@@ -578,18 +605,27 @@
         kv('Personas', personas) + kv('Hombres / Mujeres', sexo.M + ' / ' + sexo.F) + kv('Edad 0-17 · 18-59 · 60+', edad['0-17'] + ' · ' + edad['18-59'] + ' · ' + edad['60+']) + '</div>';
       $('#app').innerHTML = '<h1>Cifras</h1><div class="grid2"><section>' + mine + '</section><section id="pub"></section></div>';
       var draw = function (s, cached) {
-        $('#pub').innerHTML = '<h2>Públicas (solo datos aprobados)</h2>' + (cached ? '<div class="note">Sin conexión: última versión guardada.</div>' : '') +
-          '<div class="card">' + kv('Hogares aprobados', s.hogares) + kv('Personas', s.personas) + kv('Hombres', s.sexo.M) + kv('Mujeres', s.sexo.F) +
-          Object.keys(s.edad).map(function (k) { return kv('Edad ' + k, s.edad[k]); }).join('') + '</div><p class="mini">Los grupos menores a 5 se ocultan para proteger la privacidad. Este cálculo lo hace el servidor para no exponer datos personales.</p>';
+        var ex = !!s.exact, est = s.estados || {};
+        $('#pub').innerHTML = '<h2>' + (ex ? 'En el servidor (todos los registros)' : 'Públicas (solo datos aprobados)') + '</h2>' + (cached ? '<div class="note">Sin conexión: última versión guardada.</div>' : '') +
+          '<div class="card">' + (ex ? ['enviado', 'bloqueado', 'devuelto', 'aprobado', 'baja'].map(function (e) { return kv(e, est[e] || 0); }).join('') + '<div style="height:6px"></div><div class="mini" style="text-align:left;margin:0 0 2px">Solo datos aprobados:</div>' : '') +
+          kv('Hogares aprobados', s.hogares) + kv('Personas', s.personas) + kv('Hombres', s.sexo.M) + kv('Mujeres', s.sexo.F) +
+          Object.keys(s.edad).map(function (k) { return kv('Edad ' + k, s.edad[k]); }).join('') + '</div><p class="mini">' + (ex ? 'Con sesión iniciada ves las cifras exactas. Quien consulte sin iniciar sesión verá los grupos menores a 5 ocultos para proteger la privacidad.' : 'Los grupos menores a 5 se ocultan para proteger la privacidad. Este cálculo lo hace el servidor para no exponer datos personales.') + '</p>';
       };
       api('/api/stats').then(function (s) { ls.set('stats', JSON.stringify(s)); draw(s, false); }).catch(function () { var c = ls.get('stats'); if (c) draw(JSON.parse(c), true); else $('#pub').innerHTML = '<p class="mini">Las estadísticas públicas necesitan conexión la primera vez.</p>'; });
     });
   }
+  var ACCION = { login: 'Inicio de sesión', editar: 'Edición', aprobar: 'Aprobación', devolver: 'Devuelta al censista', excepcion: 'Excepción autorizada', resolver: 'Choque resuelto', baja_solicitada: 'Baja solicitada', baja_confirmada: 'Baja confirmada', baja_rechazada: 'Baja rechazada', reactivar: 'Familia reactivada', escritura_denegada: 'Acción denegada', cambio_clave: 'Cambio de clave', acceso_denegado: 'Acceso denegado', choque: 'Choque de versiones', crear: 'Familia creada', crear_usuario: 'Usuario creado', resolver_denegado: 'Resolución denegada' };
   function auditView() {
     $('#app').innerHTML = '<h1>Auditoría</h1><p class="mini">Cargando…</p>';
     api('/api/audit').then(function (j) {
-      $('#app').innerHTML = '<h1>Auditoría</h1><div class="note">' + (j.integrity.ok ? 'Integridad de la bitácora verificada ✓ (' + j.integrity.entries + ' registros)' : '⚠ La bitácora fue alterada (registro ' + j.integrity.broken_at + ')') + '</div>' +
-        j.items.map(function (x) { return '<div class="card"><b>' + esc(x.action) + '</b> · ' + esc(x.user) + '<div class="s mini" style="text-align:left">' + esc(new Date(x.ts).toLocaleString()) + ' · ' + esc(x.entity.slice(0, 8)) + ' ' + esc(x.detail) + '</div></div>'; }).join('');
+      return DB.all().then(function (all) {
+        var nm = {}; all.forEach(function (r) { nm[r.id] = cap(((r.data.jefe.nombres || '') + ' ' + (r.data.jefe.apellidos || '')).trim()); });
+        $('#app').innerHTML = '<h1>Auditoría</h1><div class="note ' + (j.integrity.ok ? 'ok' : 'bad') + '">' + (j.integrity.ok ? 'Integridad de la bitácora verificada ✓ (' + j.integrity.entries + ' registros)' : '⚠ La bitácora fue alterada (registro ' + j.integrity.broken_at + ')') + '</div>' +
+          j.items.map(function (x) {
+            var who = nm[x.entity] || (x.entity && x.entity !== '-' ? 'Familia ' + x.entity.slice(0, 8) : '');
+            return '<div class="card"><b>' + esc(ACCION[x.action] || x.action) + '</b> · ' + esc(x.user) + '<div class="s mini" style="text-align:left">' + esc(new Date(x.ts).toLocaleString()) + (who ? ' · ' + esc(who) : '') + (x.detail ? ' · ' + esc(x.detail) : '') + '</div></div>';
+          }).join('');
+      });
     }).catch(function () { $('#app').innerHTML = '<h1>Auditoría</h1><p class="mini">Requiere conexión con el servidor.</p>'; });
   }
   function accountView() {
@@ -598,11 +634,12 @@
     $('#app').innerHTML = '<h1>Ajustes</h1><div class="grid2"><section><h2>Apariencia</h2><div class="card"><label style="margin-top:0">Tema</label><div class="seg">' + seg + '</div>' +
       '<div class="sw wideonly"><span>Menú lateral compacto<br><span class="mini" style="text-align:left;margin:0">Solo iconos, sin nombres (PC)</span></span><input type="checkbox" data-act="compact" aria-label="Menú compacto"' + (cp ? ' checked' : '') + '></div></div>' +
       '<h2>Cuenta</h2><div class="card"><div class="kv"><span>Usuario</span><b>' + esc(S.user.n) + '</b></div><div class="kv"><span>Rol</span><b>' + esc(S.user.r) + '</b></div><div class="kv"><span>Calle</span><b>' + esc(S.user.z) + '</b></div>' +
-      '<div class="kv"><span>Última sincronización</span><b>' + (S.lastSync ? esc(new Date(S.lastSync).toLocaleString()) : 'nunca') + '</b></div><div class="kv"><span>Pendientes de enviar</span><b>' + S.pending + '</b></div><div class="kv"><span>Versión de la app</span><b>' + esc(APP_VERSION) + '</b></div>' +
+      '<div class="kv"><span>Última sincronización</span><b>' + (S.lastSync ? esc(new Date(S.lastSync).toLocaleString()) : 'nunca') + '</b></div><div class="kv"><span>Pendientes de enviar</span><b>' + S.pending + '</b></div><div class="kv"><span>Versión de la app</span><b>' + esc(APP_VERSION) + '</b></div><div class="kv"><span>Versión del servidor</span><b id="sv">…</b></div>' +
       '<div class="bar"><button class="pri" data-act="sync">Sincronizar ahora</button><button class="bad" data-act="logout">Cerrar sesión</button></div><div class="err" id="ae"></div></div></section>' +
       '<section><h2>Cambiar mi clave</h2><form id="pf" class="card"><label style="margin-top:0">Clave actual<input id="p1" type="password" autocomplete="current-password"></label><label>Clave nueva (mínimo 8)<input id="p2" type="password" autocomplete="new-password"></label><button style="margin-top:12px;width:100%">Cambiar clave</button><div class="err" id="pe"></div></form>' +
       (isL ? '<h2>Usuarios</h2><div id="ulist" class="card"><p class="mini">Cargando…</p></div><form id="uf" class="card"><b>Nuevo usuario</b><div class="row"><label>Usuario<input id="u1" autocapitalize="none"></label><label>Nombre<input id="u2"></label></div><div class="row"><label>Rol<select id="u3"><option value="censista">Censista</option><option value="lider">Líder</option><option value="auditor">Auditor</option></select></label><label>Calle (censista)<input id="u4"></label></div><label>Clave inicial (mínimo 8)<input id="u5" type="password" autocomplete="new-password"></label><button class="pri" style="margin-top:12px;width:100%">Crear usuario</button><div class="err" id="ue"></div></form>' : '') +
       '</section></div><p class="mini">Provisional v' + esc(APP_VERSION) + ' · prototipo con datos ficticios</p>';
+    api('/api/health').then(function (h) { var e = $('#sv'); if (e) e.textContent = h.server ? h.server : 'antigua: actualízala'; }).catch(function () { var e = $('#sv'); if (e) e.textContent = 'sin conexión'; });
     $('#pf').onsubmit = function (e) {
       e.preventDefault(); var pe = $('#pe'); pe.textContent = '';
       api('/api/password', { method: 'POST', body: { current: $('#p1').value, next: $('#p2').value } }).then(function () { pe.style.color = 'var(--ok)'; pe.textContent = 'Clave cambiada ✓'; $('#p1').value = ''; $('#p2').value = ''; })
@@ -690,13 +727,15 @@
     else if (a === 'baja-do') {
       var accB = t.dataset.a, beEl = $('#be'), setB = function (m) { if (beEl) beEl.textContent = m; };
       var bodyB = { id: S.cur.id, accion: accB, motivo: ($('#bm') || {}).value, detalle: ($('#bd') || {}).value };
-      if (accB === 'confirmar' && !confirm('¿Dar de baja a esta familia? Saldrá de las listas y de las cifras (se puede reactivar).')) return;
-      flush().then(function () { return S.cur.dirty ? sync(true) : null; }).then(function () {
+      (accB === 'confirmar' ? ask('¿Dar de baja a esta familia? Saldrá de las listas y de las cifras. Se puede reactivar después.', 'Dar de baja', true) : Promise.resolve(true)).then(function (okB) {
+        if (!okB) return null;
+        return flush().then(function () { return S.cur.dirty ? sync(true) : null; }).then(function () {
         if (S.cur.dirty) return setB('Primero hay que sincronizar los cambios (revisa la conexión).');
         return api('/api/baja', { method: 'POST', body: bodyB }).then(function () { return pull(); }).then(function () {
           if (accB === 'confirmar') { if (isWide()) { S.cur = null; showDetail(); } else closeAll(); } else showDetail();
         });
-      }).catch(function (e) { setB(ERR[e.message] || (e.status ? 'No se pudo completar' : 'Necesitas conexión para esto.')); });
+        });
+      }).catch(function (e) { setB(errMsg(e)); });
     }
     else if (a === 'theme') { ls.set('theme', t.dataset.t); applyPrefs(); accountView(); }
     else if (a === 'compact') { ls.set('compact', t.checked ? '1' : '0'); applyPrefs(); }
@@ -705,8 +744,10 @@
     else if (a === 'uactive') { api('/api/users/active', { method: 'POST', body: { username: t.dataset.u, active: t.dataset.a === '1' } }).then(function () { if (S.reloadUsers) S.reloadUsers(); }).catch(function (x) { err(ERR[x.message] || 'No se pudo cambiar'); }); }
     else if (a === 'logout') {
       refreshPending().then(function () {
-        if (S.pending && !confirm('Hay ' + S.pending + ' registros sin enviar. Siguen guardados en este dispositivo, pero conviene sincronizar antes. ¿Salir?')) return;
-        S.token = null; S.expired = false; ls.del('token'); S.cur = null; S.confl = null; render();
+        return (S.pending ? ask('Hay ' + pl(S.pending, 'registro') + ' sin enviar. Siguen guardados en este dispositivo, pero conviene sincronizar antes. ¿Salir?', 'Salir', true) : Promise.resolve(true)).then(function (okL) {
+          if (!okL) return;
+          S.token = null; S.expired = false; ls.del('token'); S.cur = null; S.confl = null; render();
+        });
       });
     }
   });

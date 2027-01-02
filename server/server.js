@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_VERSION = '0.6.1';
 const WEB = path.join(HERE, '..', 'web');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon' };
@@ -338,8 +339,10 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
     return { code: 200, body: { ok: true, baja: 'baja' } };
   }
 
-  function stats() {
+  function stats(exact) {
     const rows = db.prepare("SELECT data FROM households WHERE estado='aprobado' AND (baja IS NULL OR baja<>'baja')").all();
+    const estados = {};
+    for (const r of db.prepare("SELECT estado, baja, COUNT(*) n FROM households GROUP BY estado, baja").all()) { const k = r.baja === 'baja' ? 'baja' : r.estado; estados[k] = (estados[k] || 0) + r.n; }
     let personas = 0; const sexo = { M: 0, F: 0 }, edad = { '0-17': 0, '18-59': 0, '60+': 0 };
     const y = new Date().getFullYear();
     for (const r of rows) {
@@ -352,8 +355,9 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
         if (a >= 0 && a < 18) edad['0-17']++; else if (a >= 18 && a < 60) edad['18-59']++; else if (a >= 60) edad['60+']++;
       }
     }
-    const hide = (n) => (n < 5 ? '<5' : n); // protege la privacidad: no se muestran grupos pequeños
-    return { hogares: hide(rows.length), personas: hide(personas), sexo: { M: hide(sexo.M), F: hide(sexo.F) }, edad: Object.fromEntries(Object.entries(edad).map(([k, v]) => [k, hide(v)])) };
+    // Sin sesión se ocultan los grupos pequeños (privacidad). Con sesión ya se ven los registros, así que las cifras van exactas.
+    const hide = (n) => (!exact && n < 5 ? '<5' : n);
+    return { exact: !!exact, ...(exact ? { estados } : {}), hogares: hide(rows.length), personas: hide(personas), sexo: { M: hide(sexo.M), F: hide(sexo.F) }, edad: Object.fromEntries(Object.entries(edad).map(([k, v]) => [k, hide(v)])) };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -362,9 +366,9 @@ export function createApp({ dbFile = path.join(HERE, 'data.db'), secret = 'cambi
     try {
       if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, ...baseHeaders }); return res.end(); }
       if (p.startsWith('/api/')) {
-        if (p === '/api/health') return send(res, 200, { ok: true });
-        if (p === '/api/version') return send(res, 200, { latest: process.env.LATEST_CLIENT || '0.6.0', min: process.env.MIN_CLIENT || '0.0.0', url: process.env.UPDATE_URL || '' });
-        if (p === '/api/stats' && req.method === 'GET') return send(res, 200, stats());
+        if (p === '/api/health') return send(res, 200, { ok: true, server: SERVER_VERSION });
+        if (p === '/api/version') return send(res, 200, { server: SERVER_VERSION, latest: process.env.LATEST_CLIENT || SERVER_VERSION, min: process.env.MIN_CLIENT || '0.0.0', url: process.env.UPDATE_URL || '' });
+        if (p === '/api/stats' && req.method === 'GET') return send(res, 200, stats(!!authUser(req)));
         if (p === '/api/login' && req.method === 'POST') {
           const { username, password } = await readBody(req);
           const key = String(username || '').toLowerCase();
@@ -489,5 +493,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT) || 3000;
   const secret = process.env.SECRET || 'cambia-este-secreto-en-produccion';
   if (secret === 'cambia-este-secreto-en-produccion') console.warn('AVISO: define la variable SECRET antes de usar datos reales.');
-  createApp({ dbFile: process.env.DB_FILE || path.join(HERE, 'data.db'), secret }).listen(port, () => console.log(`Provisional escuchando en http://localhost:${port}`));
+  createApp({ dbFile: process.env.DB_FILE || path.join(HERE, 'data.db'), secret }).listen(port, () => console.log(`Provisional servidor v${SERVER_VERSION} escuchando en http://localhost:${port}\nCarpeta del servidor: ${HERE}`));
 }

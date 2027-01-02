@@ -187,7 +187,7 @@ test('el líder crea y desactiva usuarios; un usuario desactivado pierde el acce
 test('renovar sesión, versión y cabeceras de seguridad', async () => {
   const t = await login('censista1');
   assert.ok((await call('/api/refresh', { token: t, method: 'POST' })).json.token);
-  assert.equal((await call('/api/version')).json.latest, '0.6.0');
+  assert.equal((await call('/api/version')).json.latest, '0.6.1');
   const h = (await call('/api/version')).headers;
   assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-frame-options'), 'DENY');
 });
@@ -242,6 +242,20 @@ test('sin token se rechaza y 5 intentos fallidos bloquean el acceso', async () =
 test('estadísticas públicas ocultan grupos menores a 5', async () => {
   const s = await call('/api/stats');
   assert.equal(s.status, 200); assert.equal(s.json.hogares, '<5');
+});
+
+test('cifras: sin sesión se ocultan los grupos chicos; con sesión salen exactas y con estados', async () => {
+  const c = await login('censista2');
+  for (let i = 0; i < 2; i++) { const it = mk({ data: { jefe: { cedula: ced(), nombres: 'Cifra', apellidos: 'Prueba' + i, sexo: 'F', fnac: '1990-01-01' }, integrantes: [{ nombres: 'Hijo', apellidos: 'X', cedula: ced(), sexo: 'M', fnac: '2015-05-05', parentesco: 'hijo' }] } }); await sync(c, [it]); }
+  const pub = await call('/api/stats'); assert.equal(pub.json.exact, false); assert.equal(pub.json.estados, undefined);
+  const priv = await call('/api/stats', { token: c }); assert.equal(priv.json.exact, true);
+  assert.equal(typeof priv.json.hogares, 'number'); assert.equal(typeof priv.json.personas, 'number');
+  assert.ok(priv.json.estados.enviado >= 2);
+});
+
+test('el servidor informa su versión', async () => {
+  assert.equal((await call('/api/health')).json.server, '0.6.1');
+  assert.equal((await call('/api/version')).json.server, '0.6.1');
 });
 
 test('la bitácora está íntegra y detecta alteraciones', async () => {
